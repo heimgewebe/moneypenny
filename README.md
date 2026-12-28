@@ -2,7 +2,9 @@
 
 **Intelligente, modellübergreifende Arbeitskoordination im Heimgewebe**
 
-Status: Architektur- und Umsetzungsplan; noch kein produktiver Moneypenny-Dienst.
+Status: bestätigtes Zielbild für einen eigenständig betreibbaren Dienst; noch kein produktiver Moneypenny-Dienst.
+
+**Verbindliche Architektur:** [Zielbild und vollständige Abnahme](docs/architecture.md).
 
 ## Ziel
 
@@ -37,36 +39,22 @@ Statusdatenbank, kein konkurrierender operativer Writer. Die historische
 Moneypenny steht für eine tatsächlich ausführbare Koordinationsfunktion,
 nicht für eine neue abstrakte Plattform.
 
-## Zwei Ausführungswege, eine Moneypenny-Rolle
+## Eine Rolle, mehrere Laufzeiten
 
-### A. Dot-Penny (zuerst)
+Penny wird als eigenständiger, dauerhaft erreichbarer Koordinator entworfen.
+Bureau bleibt die einzige Auftragswahrheit; Grabowski führt aus. Der
+modellgestützte Sekretär entscheidet ereignisbezogen über Delegation,
+Priorisierung, Review und Blockaden. Der Dienst funktioniert unabhängig von
+einem offenen Chat.
 
-Ein autorisierter persönlicher Dot übernimmt die Koordinationsrolle,
-weil er bereits relevantem Gesprächs- und Projektkontext folgen kann.
-Bureau soll über vorhandene autorisierte Connector-/Ereignismechanismen
-neue Aufträge, Übernahmen, Zustandsänderungen, Blockaden und Review-Ergebnisse
-melden können. Der konkrete native Ereigniskanal und seine zuverlässige
-Zustellung müssen im Pilot bewiesen werden.
+Dot kann als interaktiver Penny dieselbe exklusive, revisionsgebundene
+Koordinationszuständigkeit übernehmen. Die API-Instanz ist keine zweite
+Aufgabenverwaltung und darf laufende Dot-Aufträge nicht duplizieren.
+Der autonome Modelladapter wird erst nach nachgewiesener Kostensicherheit
+aktiviert; kein bezahlter Fallback und keine automatischen Zusatzkosten.
 
-### B. API-Penny (optional)
-
-Eine eigenständig betreibbare Agentensitzung, z. B. mit der OpenAI Responses
-API, verwendet dieselben Bureau-Aufträge, Grabowski-Verträge und
-Chronik-Referenzen. Sie erhält nur den zur Aufgabe erforderlichen Kontext;
-private Gespräche, persönliche Erinnerungen und Zugänge werden nicht
-pauschal übernommen.
-
-Der API-Weg wird nur aktiviert, wenn er einen belegten Erreichbarkeits-
-oder Durchsatzvorteil bringt und der ausschließliche Verbrauch autorisierten
-Inklusivguthabens technisch nachgewiesen ist. Keine erworbenen Zusatzcredits,
-kein kostenpflichtiger Fallback, keine automatische Aufladung.
-Bei erschöpftem oder ungeklärtem Guthaben stoppt der API-Weg; Bureau bleibt
-funktionsfähig, Dot oder ein anderer autorisierter Koordinator kann übernehmen.
-
-Eine gemeinsame exklusive Koordinationszuständigkeit verhindert, dass
-mehrere Penny-Instanzen denselben Auftrag gleichzeitig delegieren.
-Die fachliche Entscheidung ist von ihrer technischen Ausführung getrennt.
-Ein modellgenerierter Vorschlag darf keine Befugnis erweitern.
+Siehe [verbindliches Zielbild](docs/architecture.md) für den vollständigen
+Ereignis-, Entscheidungs-, Ausführungs- und Recovery-Vertrag.
 
 ## Dynamische Agentenauswahl
 
@@ -124,28 +112,22 @@ Keine bloße Selbstauskunft, kein grüner Build als Produktionsbeweis.
 
 ## Umsetzungsplan
 
-1. **Dynamische Zugänge.** Bereits vorhandene native Abo-/Quota-Probe und
-   Gateway-Admission vervollständigen. Live-Entitlement kann eine veraltete
-   Beobachtung ablösen; explizite Sperren und Kostenzaun bleiben erhalten.
-   Test: zeitweilig verfügbarer Grok-Zugang wird ohne bezahlten Fallback
-   korrekt erkannt, tatsächlicher Entzug bleibt gesperrt.
-2. **Dot-Penny.** Ein echtes Bureau-Ereignis an den Dot ausliefern, einen
-   Auftrag ohne manuelle Copy-and-paste-Übergabe zuordnen und Empfang
-   unabhängig zurücklesen. Verlorene Zustellung, Doppelereignis, Neustart
-   und Wiederaufnahme testen. Keinen weiteren Writer oder Scheduler bauen.
-3. **Vollständiger Pilot.** Einen echten ManaBrew-/Forge-Fehlerauftrag
-   durch Diagnose, Fix, unabhängiges Review, Tests und produktive Abnahme
-   führen. Anschließend fünf bis zehn echte Aufträge über mehrere Modelle
-   hinweg, darunter ein Ausfall und ein Reviewbefund. Bereits bestehende
-   Integrationsbahnen nicht neu implementieren.
-4. **API-Penny bei nachgewiesenem Bedarf.** Ereignisgesteuerter, kleiner
-   Modell-Controller über den gleichen Vertrag. Native Kosten- und
-   Autorisierungsgrenzen, Deduplikation, Übernahme/Handback und
-   ausfallrobuste Zustände nachweisen. Nicht dauerhaft ungezielt pollen.
-5. **Auswertung und Reduktion.** Manuelle Übergaben, Zustellfehler,
-   Liegezeit, doppelte Arbeit, Korrekturschleifen, Reviewfunde, belegte
-   Abschlüsse und Zusatzkosten messen. Nur aus realen Befunden erweitern;
-   unnötige Infrastruktur entfernen.
+Die vollständige Architektur wird von Beginn an verfolgt. Der Pilot ist eine
+Abnahme ihrer Verträge, keine reduzierte Zielarchitektur.
+
+1. Vorhandene ACP-/Bureau-/Grabowski-Verträge inventarisieren und dynamische
+   Konto-/Kosten-Admission vervollständigen.
+2. Eigenständig startbaren Koordinator mit Modelladapter, Ereignissen, exklusiver
+   Zuständigkeit, Wiederaufnahme und Tests implementieren.
+3. Native Ereigniszustellung und Abgleich, Dot-Übergabe und gemeinsames
+   Push-/Pull-Claim-Modell nachweisen.
+4. API-Kostenbudget technisch absichern; erst dann autonome Modellentscheidungen
+   produktiv aktivieren.
+5. Reale, neue und bereits bearbeitete Aufgaben bis zur echten Abnahme
+   einschließlich Ausfall-, Review-, Binde- und Wiederanlauffällen validieren.
+6. Betrieb, Recovery, Wirksamkeit und Kosten messen; unnötige Komplexität entfernen.
+
+Details und Nachweise siehe [Architektur](docs/architecture.md).
 
 ## Abnahmekriterien und Nicht-Ziele
 
@@ -164,5 +146,7 @@ Keine bloße Selbstauskunft, kein grüner Build als Produktionsbeweis.
   Repository. Öffentliche Schemas, synthetische Fixtures und minimierte
   nicht-sensitive Nachweise sind ausreichend.
 
-**Leitentscheidung:** Erst Dot als Penny produktiv beweisen; danach nur
-den belegten Mehrwert einer eigenen API-Implementierung ergänzen.
+**Leitentscheidung:** Eigenständiger, dauerhaft erreichbarer Penny-Dienst mit
+Dot als gleichberechtigtem interaktivem Koordinator im selben exklusiven
+Vertrag. Modellinferenz nur bei tatsächlichem Entscheidungsbedarf und
+nachgewiesener Kostenfreiheit.
