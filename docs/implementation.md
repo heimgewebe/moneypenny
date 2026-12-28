@@ -31,6 +31,8 @@ PYTHONPATH=src python3 -m moneypenny inspect --bureau /absolute/path/to/authoriz
 ```
 
 The live inspect command invokes only Bureau's existing read-only frontier.
+A real existing repository frontier smoke test returned one task; the adapter
+reported advisory-only and no dispatch authority.
 It emits an advisory task projection, not a dispatch or task closeout.
 An unregistered resource is an explicit native failure, not an empty result.
 
@@ -42,7 +44,11 @@ claims or invokes a model. The mutating path is exercised only through
 synthetic test authorities. A real external authority must supply atomic
 fencing, CAS, intent journaling, effect idempotence and receipt recovery;
 the protocol alone does not establish those guarantees. Unknown delivery
-retains authority for recovery rather than releasing and retrying it.
+retains authority for recovery rather than releasing and retrying it. A single
+recorded decision slot per canonical task-state revision is checked before any
+model invocation (not just before applying effects); model results require a
+provider usage receipt within the reserved ceiling and explicit budget settlement.
+The reconciliation scan runs periodically even during a continuous wake stream.
 
 ## Next implementation requirements
 

@@ -6,6 +6,7 @@ No in-memory queue is treated as durable and no local task state is persisted.
 from __future__ import annotations
 
 from threading import Event
+from time import monotonic
 from typing import Callable, Iterable, Protocol
 
 from .core import Coordinator, Result, Wake
@@ -23,23 +24,28 @@ def serve(
     report: Callable[[Wake, Result], None],
     *,
     reconciliation_seconds: float = 60,
+    clock: Callable[[], float] = monotonic,
 ) -> None:
     if reconciliation_seconds <= 0:
         raise ValueError("positive reconciliation interval required")
-    # Always reconcile after process restart before trusting new wake delivery.
-    for wake in source.reconcile():
-        if stop.is_set():
-            return
-        report(wake, coordinator.handle(wake))
+    # Reconcile after restart, then periodically even if the wake stream never
+    # goes idle. A wake is a hint, not proof that all prior wakes arrived.
+    next_scan = clock()
     while not stop.is_set():
-        wake = source.next(reconciliation_seconds)
-        if stop.is_set():
-            return
-        if wake is None:
-            # Native adapter controls the bounded recoverable frontier.
+        now = clock()
+        if now >= next_scan:
             for recovered in source.reconcile():
                 if stop.is_set():
                     return
                 report(recovered, coordinator.handle(recovered))
-        else:
+            next_scan = clock() + reconciliation_seconds
+        timeout = max(0.0, next_scan - clock())
+        wake = source.next(timeout)
+        if stop.is_set():
+            return
+        if wake is not None:
             report(wake, coordinator.handle(wake))
+        else:
+            remaining = max(0.0, next_scan - clock())
+            if remaining:
+                stop.wait(remaining)

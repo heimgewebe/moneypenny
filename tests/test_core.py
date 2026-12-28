@@ -3,7 +3,7 @@ from threading import Event
 import unittest
 
 from moneypenny.core import (
-    Action, Coordinator, Decision, Fence, Grant, Outcome, Receipt,
+    Action, Coordinator, Decision, Fence, Grant, ModelResult, Outcome, Receipt,
     Route, Snapshot, Wake,
 )
 from moneypenny.service import serve
@@ -63,8 +63,9 @@ class Budget:
         return Grant("grant-1", snapshot.task_id, snapshot.revision, "account-a",
                      self.valid, True, 1000)
 
-    def settle(self, grant, *, outcome):
+    def settle(self, grant, *, outcome, result=None):
         self.settlements.append(outcome)
+        return True
 
 
 class Model:
@@ -74,7 +75,7 @@ class Model:
 
     def decide(self, snapshot, grant):
         self.calls += 1
-        return self.decision
+        return ModelResult(self.decision, "provider-usage-receipt", 10)
 
 
 class Tests(unittest.TestCase):
@@ -172,3 +173,68 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.receipt.outcome, Outcome.CONFIRMED)
         self.assertEqual(a.calls.count("apply"), 1)
         self.assertEqual(b.settlements, [Outcome.CONFIRMED])
+
+    def test_second_wake_does_not_infer_again_or_change_route(self):
+        a, b = Authority(ready(routes=(
+            Route("agent-a", "account-a", True, True, True),
+            Route("agent-b", "account-b", True, True, True),
+        ))), Budget()
+        m1 = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
+        m2 = Model(Decision(Action.DISPATCH, "alternative", "agent-b"))
+        self.assertEqual(Coordinator(a, "penny", budget=b, model=m1, advisory_only=False).handle(self.event).receipt.outcome, Outcome.CONFIRMED)
+        r = Coordinator(a, "dot", budget=b, model=m2, advisory_only=False).handle(Wake("new-event", self.event.task_id))
+        self.assertEqual(r.receipt.outcome, Outcome.CONFIRMED)
+        self.assertEqual(m2.calls, 0)
+        self.assertEqual(b.reserved, 1)
+        self.assertEqual(a.calls.count("apply"), 1)
+
+    def test_bad_provider_usage_receipt_retains_fence(self):
+        a, b = Authority(ready()), Budget()
+        class Invalid(Model):
+            def decide(self, snapshot, grant):
+                return ModelResult(self.decision, "", 1001)
+        m = Invalid(Decision(Action.DISPATCH, "eligible", "agent-a"))
+        r = Coordinator(a, "penny", budget=b, model=m, advisory_only=False).handle(self.event)
+        self.assertEqual(r.decision.action, Action.WAIT)
+        self.assertEqual(b.settlements, [Outcome.UNKNOWN])
+        self.assertIsNotNone(a.active)
+        self.assertNotIn("apply", a.calls)
+
+    def test_budget_settlement_failure_retains_fence(self):
+        a = Authority(ready())
+        class Unsettled(Budget):
+            def settle(self, grant, *, outcome, result=None):
+                return False
+        m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
+        r = Coordinator(a, "penny", budget=Unsettled(), model=m, advisory_only=False).handle(self.event)
+        self.assertEqual(r.decision.action, Action.WAIT)
+        self.assertIsNotNone(a.active)
+        self.assertNotIn("apply", a.calls)
+
+    def test_malformed_truthy_cost_flag_not_admissible(self):
+        a = Authority(ready(routes=(Route("agent-a", "account-a", True, "unknown", True),)))
+        r = Coordinator(a, "penny").handle(self.event)
+        self.assertEqual(r.decision.action, Action.WAIT)
+
+    def test_continuous_wakes_do_not_starve_reconciliation(self):
+        stop, report = Event(), []
+        class Clock:
+            now = 0.0
+            def __call__(self):
+                return self.now
+        clock = Clock()
+        class Source:
+            scans = 0
+            def reconcile(self):
+                self.scans += 1
+                if self.scans == 2:
+                    stop.set()
+                return []
+            def next(self, timeout):
+                clock.now += 1
+                return Wake("ordinary", "TASK-EXAMPLE")
+        source = Source()
+        serve(Coordinator(Authority(ready()), "penny"), source, stop,
+              lambda e, r: report.append(r), reconciliation_seconds=2, clock=clock)
+        self.assertEqual(source.scans, 2)
+        self.assertEqual(len(report), 2)

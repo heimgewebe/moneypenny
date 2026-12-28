@@ -51,8 +51,8 @@ class Route:
     @property
     def admissible(self) -> bool:
         return bool(
-            self.route_id and self.account_binding and self.available
-            and self.cost_excluded and self.owner_enabled
+            self.route_id and self.account_binding and self.available is True
+            and self.cost_excluded is True and self.owner_enabled is True
         )
 
 
@@ -128,20 +128,39 @@ class Authority(Protocol):
     def release(self, fence: Fence) -> None: ...
 
 
+@dataclass(frozen=True)
+class ModelResult:
+    decision: Decision
+    usage_receipt: str
+    used_tokens: int
+
+    def verified_for(self, grant: Grant) -> bool:
+        return bool(
+            isinstance(self.decision, Decision)
+            and isinstance(self.usage_receipt, str) and self.usage_receipt
+            and type(self.used_tokens) is int
+            and 0 <= self.used_tokens <= grant.token_ceiling
+        )
+
+
 class Budget(Protocol):
+    """Reservations must be idempotent and bound to the task-state revision."""
     def reserve(self, snapshot: Snapshot) -> Grant | None: ...
-    def settle(self, grant: Grant, *, outcome: Outcome) -> None: ...
+    def settle(
+        self, grant: Grant, *, outcome: Outcome, result: ModelResult | None = None
+    ) -> bool: ...
 
 
 class Model(Protocol):
     """The implementation must enforce the grant ceiling at the native gateway."""
-    def decide(self, snapshot: Snapshot, grant: Grant) -> Decision: ...
+    def decide(self, snapshot: Snapshot, grant: Grant) -> ModelResult: ...
 
 
-def operation_id(snapshot: Snapshot, decision: Decision) -> str:
-    # A new wake or model instance does not change the intent identity.
+def operation_id(snapshot: Snapshot) -> str:
+    # One decision slot per canonical task-state revision, even across routes.
+    # Revision must include relevant operational state, not just TaskSpec edits.
     canonical = json.dumps(
-        [snapshot.task_id, snapshot.revision, decision.action.value, decision.route_id],
+        [snapshot.task_id, snapshot.revision],
         ensure_ascii=True, separators=(",", ":"),
     )
     return sha256(canonical.encode()).hexdigest()
@@ -149,7 +168,7 @@ def operation_id(snapshot: Snapshot, decision: Decision) -> str:
 
 def classify(snapshot: Snapshot) -> Decision | None:
     """Structure-known cases need no inference. None means judgment is useful."""
-    if not snapshot.source_complete or not snapshot.revision:
+    if snapshot.source_complete is not True or not snapshot.revision:
         return Decision(Action.WAIT, "canonical source or revision unavailable")
     if snapshot.terminal:
         return Decision(Action.WAIT, "canonical task is terminal")
@@ -235,23 +254,63 @@ class Coordinator:
                 current != snapshot or not self.authority.revalidate(fence)
             ):
                 return Result(Decision(Action.WAIT, "source/fence changed; re-read on next wake"))
+            key = operation_id(current)
+            try:
+                prior = self.authority.receipt(key)
+            except Exception:
+                retain_fence = True
+                return Result(Decision(Action.RECONCILE, "prior receipt unavailable"))
+            if prior is not None:
+                if prior.operation_id != key:
+                    retain_fence = True
+                    return Result(Decision(Action.RECONCILE, "receipt identity mismatch"))
+                retain_fence = prior.outcome not in (Outcome.CONFIRMED, Outcome.NOT_STARTED)
+                return Result(Decision(Action.RECONCILE, "recorded decision; do not redispatch"), prior)
+
             decision = fixed
             if decision is None:
                 if self.budget is None or self.model is None:
                     return Result(Decision(Action.WAIT, "model adapter unavailable"))
-                grant = self.budget.reserve(current)
+                retain_fence = True
+                try:
+                    grant = self.budget.reserve(current)
+                except Exception:
+                    return Result(Decision(Action.WAIT, "budget reservation uncertain"))
                 if grant is None:
+                    retain_fence = False
                     return Result(Decision(Action.WAIT, "no native grant-only reservation"))
                 if not grant.authorizes(current):
-                    self.budget.settle(grant, outcome=Outcome.NOT_STARTED)
+                    try:
+                        retain_fence = self.budget.settle(
+                            grant, outcome=Outcome.NOT_STARTED
+                        ) is not True
+                    except Exception:
+                        pass
                     return Result(Decision(Action.WAIT, "grant not bound or cost not excluded"))
                 try:
-                    decision = self.model.decide(current, grant)
+                    model_result = self.model.decide(current, grant)
                 except Exception:
-                    # An interrupted provider call may have spent its reservation.
-                    self.budget.settle(grant, outcome=Outcome.UNKNOWN)
+                    try:
+                        self.budget.settle(grant, outcome=Outcome.UNKNOWN)
+                    except Exception:
+                        pass
                     return Result(Decision(Action.WAIT, "model result uncertain"))
-                self.budget.settle(grant, outcome=Outcome.CONFIRMED)
+                if not isinstance(model_result, ModelResult) or not model_result.verified_for(grant):
+                    try:
+                        self.budget.settle(grant, outcome=Outcome.UNKNOWN)
+                    except Exception:
+                        pass
+                    return Result(Decision(Action.WAIT, "provider usage receipt missing or invalid"))
+                try:
+                    settled = self.budget.settle(
+                        grant, outcome=Outcome.CONFIRMED, result=model_result
+                    )
+                except Exception:
+                    settled = False
+                if settled is not True:
+                    return Result(Decision(Action.WAIT, "budget settlement uncertain"))
+                retain_fence = False
+                decision = model_result.decision
             if not isinstance(decision, Decision) or not allowed(current, decision):
                 return Result(Decision(Action.WAIT, "decision outside current authority"))
             if decision.action is Action.WAIT:
@@ -261,16 +320,6 @@ class Coordinator:
             # validate the exact fence atomically inside apply as well.
             if self.authority.read(wake.task_id) != current or not self.authority.revalidate(fence):
                 return Result(Decision(Action.WAIT, "source/fence changed before effect"))
-            key = operation_id(current, decision)
-            prior = self.authority.receipt(key)
-            if prior is not None:
-                if prior.operation_id != key:
-                    retain_fence = True
-                    return Result(Decision(Action.RECONCILE, "receipt identity mismatch"))
-                # Unknown is a real state; never resubmit just because of a new wake.
-                retain_fence = prior.outcome in (Outcome.UNKNOWN, Outcome.HELD)
-                return Result(decision, prior)
-
             # The authority must record intent, validate its CAS/fence and own
             # the effect atomically/idempotently. A transport exception is not
             # proof that the action never started.
@@ -278,9 +327,9 @@ class Coordinator:
                 receipt = self.authority.apply(fence, key, decision)
             except Exception:
                 receipt = Receipt(key, Outcome.UNKNOWN)
-            if receipt.operation_id != key:
+            if not isinstance(receipt, Receipt) or receipt.operation_id != key:
                 receipt = Receipt(key, Outcome.UNKNOWN)
-            retain_fence = receipt.outcome in (Outcome.UNKNOWN, Outcome.HELD)
+            retain_fence = receipt.outcome not in (Outcome.CONFIRMED, Outcome.NOT_STARTED)
             return Result(decision, receipt)
         finally:
             # Unknown or acknowledged-in-flight work is recovered by the
