@@ -75,3 +75,27 @@ The reconciliation scan runs periodically even during a continuous wake stream.
 6. Install an independently supervised service only after the above
    contracts and real protected effects are tested. Acceptance requires a
    real delivered Bureau task with verified result, restart and takeover.
+
+## Native event reader (candidate integration)
+
+The Bureau coordination read contract provides exact TaskSpec revision and
+operational observation digest, plus bounded committed event pages with
+SHA-256 cursor-anchor identity. A reused ID with differing anchor, rewind or
+retention gap forces a new reconciliation. Start-up reads a high-water cursor
+before scanning the configured resources, so changes during the scan can be
+seen again. Event pages and a small process-local pending deque are hints;
+there is no second durable cursor, queue or task state.
+
+```sh
+PYTHONPATH=src python3 -m moneypenny watch --bureau /absolute/path/to/authorized/bureau --resource repo.magic --once
+```
+
+Omit --once for supervised read-only monitoring, with adaptive bounded poll and
+reconciliation intervals. This requires Bureau's new coordination-snapshot
+and coordination-events commands; an unsupported installed Bureau does not
+silently fall back to a writer, and an unavailable stream retries on the normal
+reconciliation schedule. A missing TaskSpec is not a new task. A digest-bound
+snapshot still does not establish live PR/CI, route, lease, or effect authority.
+The CLI is advisory-only; its authority adapter refuses every write and does
+not call a model. Production write/fence, native budget, and service installation
+remain separate acceptance requirements.

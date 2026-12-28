@@ -169,7 +169,7 @@ def operation_id(snapshot: Snapshot) -> str:
 def classify(snapshot: Snapshot) -> Decision | None:
     """Structure-known cases need no inference. None means judgment is useful."""
     if snapshot.source_complete is not True or not snapshot.revision:
-        return Decision(Action.WAIT, "canonical source or revision unavailable")
+        return Decision(Action.WAIT, "canonical source or revision incomplete")
     if snapshot.terminal:
         return Decision(Action.WAIT, "canonical task is terminal")
     if snapshot.uncertain_delivery or snapshot.active_writer:
