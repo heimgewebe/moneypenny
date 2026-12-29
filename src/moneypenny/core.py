@@ -143,16 +143,39 @@ class ModelResult:
         )
 
 
+class InvocationState(str, Enum):
+    NEW = "new"
+    SETTLED = "settled"
+    UNCERTAIN = "uncertain"
+
+
+@dataclass(frozen=True)
+class Invocation:
+    state: InvocationState
+    result: ModelResult | None = None
+
+
 class Budget(Protocol):
-    """Reservations must be idempotent and bound to the task-state revision."""
+    """Native grant owner; no process-local invocation or result cache."""
+    # The same operation ID must resolve to the same reservation across
+    # coordinator takeover. The native gateway must prevent a second call
+    # even if a process crashes before settlement or its fence expires.
     def reserve(self, snapshot: Snapshot) -> Grant | None: ...
+    def begin_invocation(self, grant: Grant, operation_id: str) -> Invocation: ...
+    # NEW is returned exactly once, after atomically recording invocation
+    # intent. SETTLED returns the durable, verified result of that intent.
+    # An ambiguous or in-flight intent returns UNCERTAIN, never NEW.
     def settle(
         self, grant: Grant, *, outcome: Outcome, result: ModelResult | None = None
     ) -> bool: ...
 
 
 class Model(Protocol):
-    """The implementation must enforce the grant ceiling at the native gateway."""
+    """The native gateway must consume the exact admitted invocation only once.
+
+    Enforce the grant ceiling and current account binding at the provider edge;
+    never treat an already-started or settled invocation as a new request.
+    """
     def decide(self, snapshot: Snapshot, grant: Grant) -> ModelResult: ...
 
 
@@ -288,27 +311,40 @@ class Coordinator:
                         pass
                     return Result(Decision(Action.WAIT, "grant not bound or cost not excluded"))
                 try:
-                    model_result = self.model.decide(current, grant)
+                    invocation = self.budget.begin_invocation(grant, key)
                 except Exception:
+                    return Result(Decision(Action.WAIT, "model invocation admission uncertain"))
+                if not isinstance(invocation, Invocation):
+                    return Result(Decision(Action.WAIT, "invalid model invocation admission"))
+                if invocation.state is InvocationState.SETTLED:
+                    model_result = invocation.result
+                    if not isinstance(model_result, ModelResult) or not model_result.verified_for(grant):
+                        return Result(Decision(Action.WAIT, "settled model result missing or invalid"))
+                elif invocation.state is InvocationState.NEW and invocation.result is None:
                     try:
-                        self.budget.settle(grant, outcome=Outcome.UNKNOWN)
+                        model_result = self.model.decide(current, grant)
                     except Exception:
-                        pass
-                    return Result(Decision(Action.WAIT, "model result uncertain"))
-                if not isinstance(model_result, ModelResult) or not model_result.verified_for(grant):
+                        try:
+                            self.budget.settle(grant, outcome=Outcome.UNKNOWN)
+                        except Exception:
+                            pass
+                        return Result(Decision(Action.WAIT, "model result uncertain"))
+                    if not isinstance(model_result, ModelResult) or not model_result.verified_for(grant):
+                        try:
+                            self.budget.settle(grant, outcome=Outcome.UNKNOWN)
+                        except Exception:
+                            pass
+                        return Result(Decision(Action.WAIT, "provider usage receipt missing or invalid"))
                     try:
-                        self.budget.settle(grant, outcome=Outcome.UNKNOWN)
+                        settled = self.budget.settle(
+                            grant, outcome=Outcome.CONFIRMED, result=model_result
+                        )
                     except Exception:
-                        pass
-                    return Result(Decision(Action.WAIT, "provider usage receipt missing or invalid"))
-                try:
-                    settled = self.budget.settle(
-                        grant, outcome=Outcome.CONFIRMED, result=model_result
-                    )
-                except Exception:
-                    settled = False
-                if settled is not True:
-                    return Result(Decision(Action.WAIT, "budget settlement uncertain"))
+                        settled = False
+                    if settled is not True:
+                        return Result(Decision(Action.WAIT, "budget settlement uncertain"))
+                else:
+                    return Result(Decision(Action.WAIT, "prior model invocation requires recovery"))
                 retain_fence = False
                 decision = model_result.decision
             if not isinstance(decision, Decision) or not allowed(current, decision):

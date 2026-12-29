@@ -46,8 +46,13 @@ fencing, CAS, intent journaling, effect idempotence and receipt recovery;
 the protocol alone does not establish those guarantees. Unknown delivery
 retains authority for recovery rather than releasing and retrying it. A single
 recorded decision slot per canonical task-state revision is checked before any
-model invocation (not just before applying effects); model results require a
-provider usage receipt within the reserved ceiling and explicit budget settlement.
+model invocation (not just before applying effects). The native grant owner must
+atomically admit an invocation once per operation ID, return a previously settled
+result for restart/takeover, and refuse a second invocation when its outcome is
+uncertain. This also covers a model returning WAIT (no execution receipt exists)
+and a crash between budget settlement and effect submission. Model results require
+a provider usage receipt within the reserved ceiling and explicit budget settlement.
+The test double exercises this contract; a native implementation is still required.
 The reconciliation scan runs periodically even during a continuous wake stream.
 
 ## Next implementation requirements

@@ -3,8 +3,8 @@ from threading import Event
 import unittest
 
 from moneypenny.core import (
-    Action, Coordinator, Decision, Fence, Grant, ModelResult, Outcome, Receipt,
-    Route, Snapshot, Wake,
+    Action, Coordinator, Decision, Fence, Grant, Invocation, InvocationState,
+    ModelResult, Outcome, Receipt, Route, Snapshot, Wake, operation_id,
 )
 from moneypenny.service import serve
 
@@ -57,14 +57,28 @@ class Budget:
         self.valid = valid
         self.reserved = 0
         self.settlements = []
+        self.grants = {}
+        self.invocations = {}
 
     def reserve(self, snapshot):
-        self.reserved += 1
-        return Grant("grant-1", snapshot.task_id, snapshot.revision, "account-a",
-                     self.valid, True, 1000)
+        key = operation_id(snapshot)
+        if key not in self.grants:
+            self.reserved += 1
+            self.grants[key] = Grant(key, snapshot.task_id, snapshot.revision, "account-a",
+                                     self.valid, True, 1000)
+        return self.grants[key]
+
+    def begin_invocation(self, grant, operation_id):
+        assert self.grants[operation_id] == grant
+        if operation_id in self.invocations:
+            return self.invocations[operation_id]
+        self.invocations[operation_id] = Invocation(InvocationState.UNCERTAIN)
+        return Invocation(InvocationState.NEW)
 
     def settle(self, grant, *, outcome, result=None):
         self.settlements.append(outcome)
+        if outcome is Outcome.CONFIRMED:
+            self.invocations[grant.reservation_id] = Invocation(InvocationState.SETTLED, result)
         return True
 
 
@@ -187,6 +201,37 @@ class Tests(unittest.TestCase):
         self.assertEqual(m2.calls, 0)
         self.assertEqual(b.reserved, 1)
         self.assertEqual(a.calls.count("apply"), 1)
+
+    def test_model_wait_is_not_reinvoked_after_restart_or_takeover(self):
+        a, b = Authority(ready()), Budget()
+        m = Model(Decision(Action.WAIT, "no good route now"))
+        for owner in ("penny", "dot", "penny"):
+            self.assertEqual(Coordinator(a, owner, budget=b, model=m, advisory_only=False)
+                             .handle(self.event).decision.action, Action.WAIT)
+        self.assertEqual((m.calls, b.reserved, b.settlements), (1, 1, [Outcome.CONFIRMED]))
+        self.assertNotIn("apply", a.calls)
+
+    def test_invocation_intent_survives_fence_loss_before_settlement(self):
+        a, b = Authority(ready()), Budget()
+        grant = b.reserve(a.snapshot)
+        self.assertIs(b.begin_invocation(grant, operation_id(a.snapshot)).state, InvocationState.NEW)
+        m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
+        r = Coordinator(a, "dot", budget=b, model=m, advisory_only=False).handle(self.event)
+        self.assertEqual(r.decision.action, Action.WAIT)
+        self.assertEqual(m.calls, 0)
+        self.assertNotIn("apply", a.calls)
+        self.assertIsNotNone(a.active)
+
+    def test_settled_model_result_is_recovered_without_second_call(self):
+        a, b = Authority(ready()), Budget()
+        grant = b.reserve(a.snapshot)
+        b.begin_invocation(grant, operation_id(a.snapshot))
+        b.settle(grant, outcome=Outcome.CONFIRMED, result=ModelResult(
+            Decision(Action.DISPATCH, "eligible", "agent-a"), "receipt", 10))
+        m = Model(Decision(Action.DISPATCH, "alternative", "agent-a"))
+        r = Coordinator(a, "dot", budget=b, model=m, advisory_only=False).handle(self.event)
+        self.assertEqual(r.receipt.outcome, Outcome.CONFIRMED)
+        self.assertEqual((m.calls, b.reserved, a.calls.count("apply")), (0, 1, 1))
 
     def test_bad_provider_usage_receipt_retains_fence(self):
         a, b = Authority(ready()), Budget()
