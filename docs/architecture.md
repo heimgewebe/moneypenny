@@ -60,13 +60,12 @@ Konfliktauflösung oder Bewertung tatsächlich Urteil verlangen.
   Beide Wege verwenden Bureau-Claim und Grabowski-Admission, keine Konkurrenz
   um denselben Auftrag.
 
-Bureau und Grabowski liefern bereits Aufgaben-, Run-, Claim-, Lease- und
-Evidenzidentitäten. Diese werden vor der Implementierung auf eine exklusive,
-revisionsgebundene Koordinationszuständigkeit geprüft und nur bei belegter Lücke
-erweitert. Die Zuständigkeit ist erneuerbar, auf einen eindeutigen Eigentümer
-gebunden und besitzt einen fencing token bzw. eine überprüfbare Generation.
-Ein verspäteter oder abgelöster Koordinator darf keine neue Wirkung erzeugen.
-Abbruch, Neustart und Übernahme müssen den bestehenden Auftrag erhalten.
+Dot und der Dienst dürfen gleichzeitig lesen. Für denselben Auftrag gilt
+ein Bureau-Claim. Änderungen an Routen, Kosten oder Modellwahl ändern die
+Planung, aber nie den Schlüssel des laufenden Versuchs. Ein gebundener
+Modellaufruf braucht vor der Wiederholung einen Abgleich mit dem zuständigen
+Konto. Dafür wird weder eine globale Penny-Sperre noch ein eigenes Journal
+eingeführt.
 
 ## Zuständigkeit und Beweisweg
 
@@ -77,8 +76,18 @@ Grabowski transportiert einen Vorschlag. Nur Bureau entscheidet beim Commit
 Abweichung wird der Vorschlag verworfen. Ein Session-Hinweis und eine beim
 Claim erzeugte Zustell-ID belegen noch keinen Empfang.
 
-Die Koordination nutzt Grabowskis bestehende Ressourcenverwaltung. Jede
-Übernahme braucht eine neue Owner-ID und einen befristeten Lease. Erneuerung
+Bureau schützt den einzelnen Auftrag. Zwei verschiedene Aufträge können
+dennoch um denselben letzten Platz konkurrieren. Penny ordnet vorhandene
+Arbeit vor neuer und zählt gemeinsam genutzte Kapazitäten nur einmal.
+Katalogangaben, Vergleichsrouten und vorgeschlagene Prüfungen sind keine
+Reservierungen. Grabowski muss bei der tatsächlichen Aufnahme die betroffenen
+Pools samt übergeordneten Grenzen atomar berücksichtigen. Solange dies für
+eine Route unbewiesen ist, bleibt die automatische Zustellung dort gesperrt.
+
+Eine Übernahme exklusiver Ausführungsressourcen nutzt Grabowskis bestehende
+Owner-IDs und befristete Leases. Ein bloßer Wechsel des Lesers braucht dafür
+keinen neuen Claim. Bei einem Wechsel des ausführenden Besitzers gilt eine
+neue Owner-ID. Erneuerung
 und Freigabe prüfen die gesamte zuletzt beobachtete Lease-Generation per CAS.
 Vor Wirkung muss die zuständige native Komponente die Generation im selben
 geschützten Übergang prüfen. Ein früherer erfolgreicher Lesezugriff genügt
@@ -173,7 +182,7 @@ A. Bestehende technische Verträge (Bureau TaskSpec/Run, ACP, native
    zu diesem Zielbild aufführen. Bestehende Arbeit wiederverwenden.
 B. Eigenständig startbarer Penny-Dienst mit sauber getrenntem
    Modellentscheidungsadapter, Ereignis-/Bureau-/Grabowski-Verträgen,
-   exklusiver Koordinationszuständigkeit, Wiederaufnahme und Simulation.
+   eindeutiger Zuständigkeit pro Aufgabe, Wiederaufnahme und Simulation.
    Keine neue fachliche Zustandsdatenbank.
 C. Kanonische Ereignisse und robusten Native-Abgleich anschließen. Dot über
    einen authentifizierten Weckkanal in denselben Vertrag aufnehmen. Sowohl
