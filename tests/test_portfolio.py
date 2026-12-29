@@ -172,3 +172,24 @@ class TestPortfolio(unittest.TestCase):
         catalog["quota_pools"]["parent"]["parent_pool"] = "shared"
         with self.assertRaises(ValueError):
             capacity_window(ordered, catalog)
+
+    def test_bad_snapshot_cannot_starve_later_tasks_or_events(self):
+        from moneypenny.core import Snapshot, Wake
+        class Source:
+            def reconcile(self):
+                return [Wake("scan", "TASK-BAD"), Wake("scan", "TASK-GOOD")]
+            def next(self, timeout):
+                return Wake("event", "TASK-GOOD")
+        class Reads:
+            def read(self, task):
+                if task == "TASK-BAD":
+                    raise ValueError("unreadable")
+                return Snapshot(task, SHA, "ready")
+        stop, received = Event(), []
+        def report(wake, result):
+            received.append(wake.event_id)
+            if len(received) == 2:
+                stop.set()
+        with self.assertLogs(level="WARNING"):
+            serve(Coordinator(Reads(), "advisory"), Source(), stop, report)
+        self.assertEqual(received, ["scan", "event"])

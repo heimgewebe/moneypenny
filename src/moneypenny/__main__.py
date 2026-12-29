@@ -17,7 +17,7 @@ from .portfolio import Portfolio, Pins
 from .frontier import read_frontier
 from .bureau import BureauReadClient, BureauEventSource, ReadOnlyAuthority
 from .core import Coordinator
-from .service import serve
+from .service import observe_one, serve
 
 
 def main() -> int:
@@ -115,13 +115,15 @@ def main() -> int:
             }), flush=True)
 
         if args.once:
+            successful = True
             try:
                 for wake in source.reconcile():
-                    report(wake, coordinator.handle(wake))
+                    if not observe_one(coordinator, wake, report):
+                        successful = False
             except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
                 print(json.dumps({"dispatch_authorized": False, "error": type(exc).__name__}), file=sys.stderr)
                 return 2
-            return 0
+            return 0 if successful else 2
         serve(coordinator, source, stop, report, reconciliation_seconds=args.reconcile_seconds)
         return 0
     return 2

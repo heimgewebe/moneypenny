@@ -164,3 +164,13 @@ handover. Use native Grabowski resource generations at the execution edge
 for scarce pool slots. The test Fence models this boundary only. Do not add a
 third coordinator lock or a Penny journal. Until native submission binds all
 required slots and verifies the claim, neither CLI mode can perform a pickup.
+
+A read error for one scoped task is logged separately. Other tasks and
+subsequent event polling continue. One-shot mode still exits nonzero after
+reporting healthy tasks. No failed read is treated as an empty queue.
+
+WAIT is settled in the grant owner's invocation result, keyed by planning ID.
+It intentionally consumes no execution receipt. A second call for that plan
+must return the settled result. A new execution receipt for WAIT would block
+a materially changed plan on the same task. The synthetic grant regression
+covers this requirement. It does not certify any provider's implementation.

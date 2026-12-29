@@ -20,6 +20,19 @@ class Source(Protocol):
     def reconcile(self) -> Iterable[Wake]: ...
 
 
+def observe_one(coordinator: Coordinator, wake: Wake, report: Callable[[Wake, Result], None]) -> bool:
+    """A broken advisory read cannot starve the next task. Never swallow effects."""
+    try:
+        result = coordinator.handle(wake)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        if not coordinator.advisory_only:
+            raise
+        logging.warning("task observation unavailable (%s) for %s", type(exc).__name__, wake.task_id)
+        return False
+    report(wake, result)
+    return True
+
+
 def serve(
     coordinator: Coordinator,
     source: Source,
@@ -41,14 +54,14 @@ def serve(
                 for recovered in source.reconcile():
                     if stop.is_set():
                         return
-                    report(recovered, coordinator.handle(recovered))
+                    observe_one(coordinator, recovered, report)
                 next_scan = clock() + reconciliation_seconds
             timeout = max(0.0, next_scan - clock())
             wake = source.next(timeout)
             if stop.is_set():
                 return
             if wake is not None:
-                report(wake, coordinator.handle(wake))
+                observe_one(coordinator, wake, report)
             else:
                 remaining = max(0.0, next_scan - clock())
                 if remaining:

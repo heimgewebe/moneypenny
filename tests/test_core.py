@@ -219,6 +219,10 @@ class Tests(unittest.TestCase):
             self.assertEqual(Coordinator(a, owner, budget=b, model=m, advisory_only=False)
                              .handle(self.event).decision.action, Action.WAIT)
         self.assertEqual((m.calls, b.reserved, b.settlements), (1, 1, [Outcome.CONFIRMED]))
+        cached = b.invocations[planning_id(a.snapshot)]
+        self.assertIs(cached.state, InvocationState.SETTLED)
+        self.assertIs(cached.result.decision.action, Action.WAIT)
+        self.assertNotEqual(cached.reservation_id, operation_id(a.snapshot))
         self.assertNotIn("apply", a.calls)
 
     def test_invocation_intent_survives_fence_loss_before_settlement(self):
