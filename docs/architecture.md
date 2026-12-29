@@ -20,23 +20,23 @@ oder Ausfallsicherheit bringt.
 ## Architekturentscheidung
 
 ```mermaid
-flowchart LR
-  User[Eigentümer / Dot] --> B[Bureau: Aufträge, Zustände, Abnahmen]
-  B --> E[Native Ereignisse und Zustandsabgleich]
-  E --> P[Penny: dauerhaft erreichbarer Koordinator]
-  P --> B
-  P --> G[Grabowski: Admission, Routing, Zustellung, Ausführung]
-  G --> A[Agenten: Codex, Claude, Grok, weitere]
-  A --> G
-  G --> B
-  C[Chronik: Evidenz und Wissen] --> P
-  P --> C
-  D[Dot als interaktiver Penny] <-->|gleicher Koordinationsvertrag| P
+flowchart TD
+  U[Eigentümer] -->|Auftrag| G[Grabowski]
+  G -->|Antrag mit Erwartungswerten| B[Bureau]
+  B -->|Commit und Run-ID| G
+  B -->|Ereignisse und Lesestand| P[Penny]
+  C[Chronik] -->|Historie| P
+  D[Dot] -->|gleiche Zuständigkeit| P
+  M[API-Dienst] -->|gleiche Zuständigkeit| P
+  P -->|Entscheidung beantragen| G
+  G -->|zugelassener Auftrag| A[Agent]
+  A -->|Ergebnis| G
+  G -->|minimierte Nachweise| C
 ```
 
 Bureau bleibt die einzige fachliche Quelle für Aufträge, Prioritäten,
-Abhängigkeiten, Claims und Abnahmekriterien. Grabowski bleibt der operative
-Gatekeeper und einzige autoritative Writer. Chronik bewahrt relevante
+Abhängigkeiten, Claims und Abnahmekriterien. Nur Grabowski darf die technischen
+Eingriffe prüfen und ausführen. Chronik bewahrt relevante
 Entscheidungen, Befunde und Nachweise. Penny ist die **intelligente
 Koordinationsfunktion**, nicht eine neue Aufgabenverwaltung, kein zweiter
 Dispatcher mit Schreibhoheit und kein zweites Langzeitgedächtnis.
@@ -55,18 +55,64 @@ Konfliktauflösung oder Bewertung tatsächlich Urteil verlangen.
   denselben Vertrag genutzt werden.
 - Dot: interaktiver Koordinator im exakt gleichen Zuständigkeitsvertrag,
   mit zusätzlichem persönlichen Kontext, soweit er für die Arbeit erforderlich
-  und autorisiert ist. Der Dienst übernimmt wieder, wenn Dot nicht erreichbar ist.
+  und autorisiert ist. Dot und der Dienst können einander in beiden Richtungen
+  ablösen.
 - Agenten: dürfen Aufgaben selbst abholen oder gezielt zugewiesen bekommen.
   Beide Wege verwenden Bureau-Claim und Grabowski-Admission, keine Konkurrenz
   um denselben Auftrag.
 
-Bureau und Grabowski liefern bereits Aufgaben-, Run-, Claim-, Lease- und
-Evidenzidentitäten. Diese werden vor der Implementierung auf eine exklusive,
-revisionsgebundene Koordinationszuständigkeit geprüft und nur bei belegter Lücke
-erweitert. Die Zuständigkeit ist erneuerbar, auf einen eindeutigen Eigentümer
-gebunden und besitzt einen fencing token bzw. eine überprüfbare Generation.
-Ein verspäteter oder abgelöster Koordinator darf keine neue Wirkung erzeugen.
-Abbruch, Neustart und Übernahme müssen den bestehenden Auftrag erhalten.
+Dot und der Dienst dürfen gleichzeitig lesen. Für denselben Auftrag gilt
+ein Bureau-Claim. Änderungen an Routen, Kosten oder Modellwahl ändern die
+Planung, aber nie den Schlüssel des laufenden Versuchs. Ein gebundener
+Modellaufruf braucht vor der Wiederholung einen Abgleich mit dem zuständigen
+Konto. Dafür wird weder eine globale Penny-Sperre noch ein eigenes Journal
+eingeführt.
+
+Ein Ausfall oder eine ausbleibende Antwort löst nur den Abgleich aus. Vor
+einer Übernahme liest der Nachfolger den bestehenden Versuch und dessen
+Zustellstand. Erst nach nativer Freigabe oder bestätigtem Ablauf und erneuter
+Berechtigungsprüfung darf er die Ausführung übernehmen. Ungewisse Wirkungen
+bleiben gesperrt. Auch eine Review-Anfrage behält bei Wiederholung dieselbe
+native Request-ID für denselben Auftrag, Versuch, Prüfschritt und Quellstand.
+Ein Wechsel zwischen Dienst und Dot ändert diese Identität nicht.
+
+## Zuständigkeit und Beweisweg
+
+Bureau schreibt seine Zustandsübergänge selbst. Grabowski prüft und vermittelt
+Anträge und führt freigegebene externe Wirkungen aus. Der Pfeil von Penny zu
+Grabowski transportiert einen Vorschlag. Nur Bureau entscheidet beim Commit
+über TaskSpec-Version und -Digest, wirksamen Vorzustand und Versuch. Bei
+Abweichung wird der Vorschlag verworfen. Ein Session-Hinweis und eine beim
+Claim erzeugte Zustell-ID belegen noch keinen Empfang.
+
+Bureau schützt den einzelnen Auftrag. Zwei verschiedene Aufträge können
+dennoch um denselben letzten Platz konkurrieren. Penny ordnet vorhandene
+Arbeit vor neuer und zählt gemeinsam genutzte Kapazitäten nur einmal.
+Katalogangaben, Vergleichsrouten und vorgeschlagene Prüfungen sind keine
+Reservierungen. Grabowski muss bei der tatsächlichen Aufnahme die betroffenen
+Pools samt übergeordneten Grenzen atomar berücksichtigen. Solange dies für
+eine Route unbewiesen ist, bleibt die automatische Zustellung dort gesperrt.
+
+Eine Übernahme exklusiver Ausführungsressourcen nutzt Grabowskis bestehende
+Owner-IDs und befristete Leases. Ein bloßer Wechsel des Lesers braucht dafür
+keinen neuen Claim. Bei einem Wechsel des ausführenden Besitzers gilt eine
+neue Owner-ID. Erneuerung
+und Freigabe prüfen die gesamte zuletzt beobachtete Lease-Generation per CAS.
+Vor Wirkung muss die zuständige native Komponente die Generation im selben
+geschützten Übergang prüfen. Ein früherer erfolgreicher Lesezugriff genügt
+dafür nicht. Bei Antwortverlust liest der Nachfolger zuerst Claim-Intent,
+Run, Zustelljournal und Ergebnis zum ursprünglichen Schlüssel. Ein unklarer
+Ausgang sperrt neue Wirkung auch nach Lease-Ablauf. Ein befristeter Abgleich
+endet bei bleibender Unklarheit mit einem sichtbaren Blocker.
+
+Ein geändertes Routenangebot oder Kostenrecht darf eine abgeschlossene
+Warteentscheidung neu zur Auswahl stellen. Der ursprüngliche Claim bleibt
+dabei identisch. Ein ungeklärter Modellaufruf muss zuerst abgeglichen werden.
+Für eine API-Entscheidung bindet die Freigabe Modell, Konto, Plan,
+Reservierung, Obergrenze und Verbrauchsbeleg. Für die Ausführung prüft Grabowski gesondert
+die konkrete Route, Kosten, Rollen und Berechtigungen. Für ein unabhängiges
+Review müssen Herstellerfamilie und Unabhängigkeitsgruppe gegenüber dem
+tatsächlichen Autor wechseln.
 
 ## Entscheidungs- und Ausführungsvertrag
 
@@ -129,13 +175,24 @@ jeweils zuständigen nativen Secret-Speicher. Aufgaben, Rohlogs und private
 Chatkontexte werden nicht in dieses öffentliche Repository übernommen.
 
 Budget ist eine operative Zulassungsbedingung, keine bloße Modellanweisung.
+Ein einziger autorisierter Zugang reicht für die Koordination. Jeder Zugang
+hat seine eigene Kostenprüfung. Eine gesperrte API blockiert weder Dot noch
+einen zulässigen Abo-Zugang. Für das Abo prüft Grabowski vor dem Aufruf
+das gebundene Konto, den enthaltenen Tarif und die zulässige Rolle.
+Zusatznutzung, Kaufguthaben, automatische Aufladung und bezahlte Ausweichwege
+müssen ausgeschlossen sein. Bei Erschöpfung stoppt diese Route. Die native
+Rückmeldung zum Aufruf belegt den Versuch und sein Ergebnis oder die
+Ablehnung. Sie beweist weder ein verfügbares API-Budget noch die Zulassung
+eines Bearbeiters. Fehlende Rückmeldung erfordert Abgleich vor Wiederholung.
+
 Der API-Adapter darf ausschließlich nachweislich verfügbares autorisiertes
 Inklusivguthaben verwenden. Keine erworbenen Zusatzcredits, keine automatische
 Aufladung und kein bezahlter Fallback. Unbekannte Restquote ist ein
 Planungshinweis, aber ungeklärte Kostenfreiheit verhindert kostenrelevante
 Ausführung. Budgetreservierung, harte Abbruchgrenze und Verbrauchsbeleg
 müssen nativ abgesichert sein, bevor die API produktiv aktiviert wird. Bei
-fehlender Freigabe bleiben deterministische Koordination und Dot funktionsfähig.
+fehlender Freigabe bleiben deterministische Lesewege verfügbar. Die Übergabe
+an Dot braucht einen eigenen Nachweis.
 
 ## Umsetzung und vollständige Abnahme
 
@@ -144,7 +201,7 @@ A. Bestehende technische Verträge (Bureau TaskSpec/Run, ACP, native
    zu diesem Zielbild aufführen. Bestehende Arbeit wiederverwenden.
 B. Eigenständig startbarer Penny-Dienst mit sauber getrenntem
    Modellentscheidungsadapter, Ereignis-/Bureau-/Grabowski-Verträgen,
-   exklusiver Koordinationszuständigkeit, Wiederaufnahme und Simulation.
+   eindeutiger Zuständigkeit pro Aufgabe, Wiederaufnahme und Simulation.
    Keine neue fachliche Zustandsdatenbank.
 C. Kanonische Ereignisse und robusten Native-Abgleich anschließen. Dot über
    einen authentifizierten Weckkanal in denselben Vertrag aufnehmen. Sowohl

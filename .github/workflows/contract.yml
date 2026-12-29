@@ -1,0 +1,44 @@
+name: Documentation
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check the published architecture and local document links
+        run: |
+          python3 -I -B - <<'PY'
+          from pathlib import Path
+          import re
+          from urllib.parse import unquote, urlsplit
+
+          root = Path.cwd()
+          architecture = root / "docs/architecture.md"
+          for doc in (root / "README.md", architecture):
+              text = doc.read_text(encoding="utf-8")
+              if not text.startswith("# ") or not re.search(r"^## .+", text, re.M):
+                  raise SystemExit(f"{doc.name}: missing title or sections")
+              if len(re.findall(r"^\x60{3}", text, re.M)) % 2:
+                  raise SystemExit(f"{doc.name}: unclosed code block")
+              targets = set()
+              for href in re.findall(r"\]\(([^)\s]+)\)", text):
+                  url = urlsplit(href)
+                  if url.scheme or url.netloc or not url.path:
+                      continue
+                  target = (doc.parent / unquote(url.path)).resolve()
+                  if not target.is_relative_to(root) or not target.is_file():
+                      raise SystemExit(f"{doc.name}: invalid local link {href!r}")
+                  targets.add(target)
+              if doc.name == "README.md" and architecture not in targets:
+                  raise SystemExit("README.md must link to the architecture")
+          PY
