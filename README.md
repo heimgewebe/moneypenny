@@ -37,8 +37,8 @@ Statusdatenbank, kein konkurrierender operativer Writer.
 
 ## Nachfolge und Betriebsstand
 
-Penny übernimmt die modellübergreifende Koordination von
-[Regie](https://github.com/heimgewebe/regie) vollständig. Regie bleibt
+Penny ist die alleinige Nachfolgerin für die modellübergreifende Koordination von
+[Regie](https://github.com/heimgewebe/regie). Regie bleibt
 historische Referenz und wird nicht parallel betrieben oder wiederbelebt.
 Die bestehenden technischen Funktionen für Projektauflösung, Bindung,
 Zustellung und Empfang verbleiben bei ihren nativen Komponenten.
@@ -49,7 +49,9 @@ Operationen als einziger operativer Writer aus. Chronik bewahrt historische
 Evidenz. Eine zusätzliche Penny-Sperre, Queue oder Quittungsdatenbank ist
 dafür nicht vorgesehen.
 
-**In Entwicklung.** Die Registrierung und die lesende Koordination sind
+**In Entwicklung.** Dieser Architekturstand startet keinen Dienst. Bis zur
+Abnahme bleiben offene Vorgänge in Bureau sichtbar und werden über Grabowski
+geprüft. Die Registrierung und die lesende Koordination sind
 belegt. Ein isolierter Ausführungsnachweis ist keine produktive Zustellung.
 Der Produktivstatus erfordert den laufenden Dienst, nachgewiesene
 Kostenbegrenzung, einmalige automatische Zustellung, Wiederaufnahme,
@@ -137,8 +139,9 @@ Abnahme ihrer Verträge, keine reduzierte Zielarchitektur.
    Zuständigkeit, Wiederaufnahme und Tests implementieren.
 3. Native Ereigniszustellung und Abgleich, Dot-Übergabe und gemeinsames
    Push-/Pull-Claim-Modell nachweisen.
-4. API-Kostenbudget technisch absichern; erst dann autonome Modellentscheidungen
-   produktiv aktivieren.
+4. Jeden Zugang getrennt zulassen. Ein kostenfreier, authentisierter Abo-
+   oder Dot-Zugang genügt. Die API bleibt bis zum Nachweis des harten
+   Inklusivbudgets gesperrt. Das sperrt keinen anderen zulässigen Weg.
 5. Reale, neue und bereits bearbeitete Aufgaben bis zur echten Abnahme
    einschließlich Ausfall-, Review-, Binde- und Wiederanlauffällen validieren.
 6. Betrieb, Recovery, Wirksamkeit und Kosten messen; unnötige Komplexität entfernen.

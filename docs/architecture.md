@@ -35,8 +35,8 @@ flowchart TD
 ```
 
 Bureau bleibt die einzige fachliche Quelle für Aufträge, Prioritäten,
-Abhängigkeiten, Claims und Abnahmekriterien. Grabowski bleibt der operative
-Gatekeeper und einzige autoritative Writer. Chronik bewahrt relevante
+Abhängigkeiten, Claims und Abnahmekriterien. Nur Grabowski darf die technischen
+Eingriffe prüfen und ausführen. Chronik bewahrt relevante
 Entscheidungen, Befunde und Nachweise. Penny ist die **intelligente
 Koordinationsfunktion**, nicht eine neue Aufgabenverwaltung, kein zweiter
 Dispatcher mit Schreibhoheit und kein zweites Langzeitgedächtnis.
@@ -55,7 +55,8 @@ Konfliktauflösung oder Bewertung tatsächlich Urteil verlangen.
   denselben Vertrag genutzt werden.
 - Dot: interaktiver Koordinator im exakt gleichen Zuständigkeitsvertrag,
   mit zusätzlichem persönlichen Kontext, soweit er für die Arbeit erforderlich
-  und autorisiert ist. Der Dienst übernimmt wieder, wenn Dot nicht erreichbar ist.
+  und autorisiert ist. Dot und der Dienst können einander in beiden Richtungen
+  ablösen.
 - Agenten: dürfen Aufgaben selbst abholen oder gezielt zugewiesen bekommen.
   Beide Wege verwenden Bureau-Claim und Grabowski-Admission, keine Konkurrenz
   um denselben Auftrag.
@@ -66,6 +67,14 @@ Planung, aber nie den Schlüssel des laufenden Versuchs. Ein gebundener
 Modellaufruf braucht vor der Wiederholung einen Abgleich mit dem zuständigen
 Konto. Dafür wird weder eine globale Penny-Sperre noch ein eigenes Journal
 eingeführt.
+
+Ein Ausfall oder eine ausbleibende Antwort löst nur den Abgleich aus. Vor
+einer Übernahme liest der Nachfolger den bestehenden Versuch und dessen
+Zustellstand. Erst nach nativer Freigabe oder bestätigtem Ablauf und erneuter
+Berechtigungsprüfung darf er die Ausführung übernehmen. Ungewisse Wirkungen
+bleiben gesperrt. Auch eine Review-Anfrage behält bei Wiederholung dieselbe
+native Request-ID für denselben Auftrag, Versuch, Prüfschritt und Quellstand.
+Ein Wechsel zwischen Dienst und Dot ändert diese Identität nicht.
 
 ## Zuständigkeit und Beweisweg
 
@@ -99,8 +108,8 @@ endet bei bleibender Unklarheit mit einem sichtbaren Blocker.
 Ein geändertes Routenangebot oder Kostenrecht darf eine abgeschlossene
 Warteentscheidung neu zur Auswahl stellen. Der ursprüngliche Claim bleibt
 dabei identisch. Ein ungeklärter Modellaufruf muss zuerst abgeglichen werden.
-Der Grant für Pennys Entscheidung bindet Modell, Konto, Plan, Reservierung,
-Obergrenze und Verbrauchsbeleg. Für die Ausführung prüft Grabowski gesondert
+Für eine API-Entscheidung bindet die Freigabe Modell, Konto, Plan,
+Reservierung, Obergrenze und Verbrauchsbeleg. Für die Ausführung prüft Grabowski gesondert
 die konkrete Route, Kosten, Rollen und Berechtigungen. Für ein unabhängiges
 Review müssen Herstellerfamilie und Unabhängigkeitsgruppe gegenüber dem
 tatsächlichen Autor wechseln.
@@ -166,6 +175,16 @@ jeweils zuständigen nativen Secret-Speicher. Aufgaben, Rohlogs und private
 Chatkontexte werden nicht in dieses öffentliche Repository übernommen.
 
 Budget ist eine operative Zulassungsbedingung, keine bloße Modellanweisung.
+Ein einziger autorisierter Zugang reicht für die Koordination. Jeder Zugang
+hat seine eigene Kostenprüfung. Eine gesperrte API blockiert weder Dot noch
+einen zulässigen Abo-Zugang. Für das Abo prüft Grabowski vor dem Aufruf
+das gebundene Konto, den enthaltenen Tarif und die zulässige Rolle.
+Zusatznutzung, Kaufguthaben, automatische Aufladung und bezahlte Ausweichwege
+müssen ausgeschlossen sein. Bei Erschöpfung stoppt diese Route. Die native
+Rückmeldung zum Aufruf belegt den Versuch und sein Ergebnis oder die
+Ablehnung. Sie beweist weder ein verfügbares API-Budget noch die Zulassung
+eines Bearbeiters. Fehlende Rückmeldung erfordert Abgleich vor Wiederholung.
+
 Der API-Adapter darf ausschließlich nachweislich verfügbares autorisiertes
 Inklusivguthaben verwenden. Keine erworbenen Zusatzcredits, keine automatische
 Aufladung und kein bezahlter Fallback. Unbekannte Restquote ist ein
