@@ -106,13 +106,6 @@ class Portfolio:
             except (ValueError, TypeError, KeyError) as exc:
                 report["capacity"] = {"status": "unavailable", "scope_checks": [],
                                       "reason": diagnostic(exc), "reserved": False}
-        leading = next((a for a in _RANK if counts.get(a, 0)), None)
-        if (data["sample_truncated"] or (leading is not None and
-                counts[leading] > sum(a == leading for a, _, _ in ordered))):
-            report["native_action"] = leading
-            report["decision"] = asdict(Decision(Action.RECONCILE, "incomplete leading cohort"))
-            self.pins.check_manifest()
-            return report
         if verify_run is not None:
             # One live recheck of an existing item. Never take a URL or
             # standalone task from the caller, even on a manual read.
@@ -121,6 +114,13 @@ class Portfolio:
             if (not _RUN.fullmatch(verify_run) or report["partial_sample"] or len(selected) != 1):
                 raise ValueError("unavailable verification run")
             ordered = selected
+        leading = next((a for a in _RANK if counts.get(a, 0)), None)
+        if (data["sample_truncated"] or (leading is not None and
+                counts[leading] > sum(a == leading for a, _, _ in ordered))):
+            report["native_action"] = leading
+            report["decision"] = asdict(Decision(Action.RECONCILE, "incomplete leading cohort"))
+            self.pins.check_manifest()
+            return report
         if not ordered:
             decision = Decision(Action.WAIT, "no candidate in Bureau sample")
         else:
@@ -204,6 +204,8 @@ class Portfolio:
                 return Decision(Action.RECONCILE, "invalid native successor binding")
             head = successor
         if pr.get("headRefOid") != head:
+            if successor is not None:
+                return Decision(Action.RECONCILE, "head differs from effective native successor")
             return self._head_drift(row["task_id"], run_id, report)
         # A concurrent closeout or successor invalidates this decision.
         latest = self.read("run", run_id, "--progress")
@@ -231,10 +233,11 @@ class Portfolio:
             raise ValueError("invalid merge commit")
         report["pr"]["merge"] = merge_id
         decision = existing_action(pr.get("state"), merge_id)
-        if decision.action is Action.VERIFY:
+        if decision.action in (Action.VERIFY, Action.REVIEW):
             # Only observations on the verified PR. Rollups may be partial,
             # include optional checks and never establish acceptance.
             report["verification"] = {
+                "checks_may_be_partial": True,
                 "head_checks": _check_counts(fresh.get("statusCheckRollup")),
                 "criteria_observed": len(criteria),
                 "acceptance_written": False,
@@ -250,6 +253,7 @@ def _check_counts(checks) -> dict[str, int] | None:
         check = _object(entry)
         status = check.get("conclusion") or check.get("state") or check.get("status")
         if status not in ("SUCCESS", "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT",
+                          "STARTUP_FAILURE", "ACTION_REQUIRED", "STALE", "EXPECTED", "WAITING", "REQUESTED",
                           "IN_PROGRESS", "QUEUED", "PENDING", "SKIPPED", "NEUTRAL"):
             status = "UNKNOWN"
         counts[status] = counts.get(status, 0) + 1

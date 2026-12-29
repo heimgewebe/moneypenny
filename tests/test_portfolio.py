@@ -473,3 +473,42 @@ class TestPortfolio(unittest.TestCase):
         self.assertEqual(report["run_id"], RUN)
         self.assertIs(report["decision"]["action"], Action.VERIFY)
         self.assertFalse(report["dispatch_authorized"])
+
+    def test_exact_run_requires_complete_sample_even_if_leader_is_missing(self):
+        class Partial(NativeReads):
+            truncated = False
+
+            def read(self, *args):
+                result = super().read(*args)
+                if args[0] == "what-now":
+                    result["sample_truncated"] = self.truncated
+                    if not self.truncated:
+                        result["sample_counts"]["verify"] += 1
+                return result
+
+        for truncated in (True, False):
+            p = Partial()
+            p.truncated = truncated
+            self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
+            for run in (RUN, "invalid"):
+                with self.assertRaises(ValueError):
+                    p.scan(verify_run=run)
+            self.assertEqual(p.pull_calls, 0)
+
+    def test_effective_head_drift_does_not_reuse_prior_event(self):
+        p = NativeReads()
+        p.run["pr_head_successor_sha"] = "d" * 40
+        result = p.scan(verify_run=RUN)
+        p.client.snapshot.assert_not_called()
+        self.assertIs(result["decision"]["action"], Action.RECONCILE)
+        self.assertNotIn("successor_event_id", result)
+
+    def test_review_rollup_is_only_an_observation(self):
+        p = NativeReads()
+        states = ("STARTUP_FAILURE", "ACTION_REQUIRED", "STALE", "EXPECTED", "WAITING", "REQUESTED")
+        p.pr.update(state="OPEN", mergeCommit=None, statusCheckRollup=[{"state": s} for s in states])
+        result = p.scan(verify_run=RUN)
+        self.assertIs(result["decision"]["action"], Action.REVIEW)
+        self.assertEqual(result["verification"]["head_checks"], dict.fromkeys(states, 1))
+        self.assertTrue(result["verification"]["checks_may_be_partial"])
+        self.assertFalse(result["verification"]["acceptance_written"])

@@ -32,7 +32,7 @@ def main() -> int:
     mode = watch.add_mutually_exclusive_group(required=True)
     mode.add_argument("--resource", action="append")
     mode.add_argument("--portfolio", action="store_true", help="rank native work and reconcile the leading bound PR")
-    watch.add_argument("--verify-run", help="inspect one existing verification in a complete one-shot portfolio")
+    watch.add_argument("--verify-run", help="inspect one existing verification (exit 0 verify, 1 held, 2 error)")
     watch.add_argument("--gh", type=Path)
     watch.add_argument("--gh-sha256")
     watch.add_argument("--grabowski-python", type=Path,
@@ -113,7 +113,11 @@ def main() -> int:
                               "error": type(exc).__name__, "reason": diagnostic(exc), "decision": {"action": "wait"}}
                 print(json.dumps(record), flush=True)
                 if args.once:
-                    return 2 if "error" in record else 0
+                    if "error" in record:
+                        return 2
+                    if args.verify_run is not None and record["decision"]["action"] != "verify":
+                        return 1
+                    return 0
                 delay = (min(max(300, args.reconcile_seconds), delay * 2)
                          if previous == record else args.reconcile_seconds)
                 previous = record
