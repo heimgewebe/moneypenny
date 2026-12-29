@@ -66,6 +66,7 @@ class RouteObservation:
     zero_marginal_policy: bool
     catalog_current: bool
     effect_authorized: bool = False
+    writer_candidate: bool = False
 
 
 def _object(value: object) -> dict:
@@ -134,7 +135,10 @@ def parse_native_catalog(document: dict) -> tuple[RouteObservation, ...]:
             role = _text(route.get("authority_role"))
             result.append(RouteObservation(rid, provider, role, status, ids,
                                             all(_zero_policy(_object(pools[x])) for x in ids),
-                                            current))
+                                            current, writer_candidate=(
+                                                route.get("scoped_writer_capable") is True
+                                                and route.get("contrast_only") is False
+                                                and route.get("review_only") is False)))
     return tuple(result)
 
 @dataclass(frozen=True)

@@ -51,6 +51,10 @@ def _json(argv: list[str]) -> dict:
     return _object(json.loads(p.stdout))
 
 
+class SourceMismatch(ValueError):
+    """Stop the complete scan if the native source is no longer trusted."""
+
+
 class Portfolio:
     def __init__(self, executable: Path, gh: Path, pins: Pins):
         if not all(p.is_absolute() and p.is_file() for p in (executable, gh)):
@@ -59,11 +63,14 @@ class Portfolio:
 
     def read(self, *args: str) -> dict:
         if sha256(self.executable.read_bytes()).hexdigest() != _digest(self.pins.launcher):
-            raise ValueError("unexpected Bureau executable")
+            raise SourceMismatch("unexpected Bureau executable")
         envelope = _json([str(self.executable), "--json-envelope", *args])
         if envelope.get("schema_version") != 1:
             raise ValueError("unknown envelope")
-        self.pins.verify(_object(envelope.get("runtime_identity")))
+        try:
+            self.pins.verify(_object(envelope.get("runtime_identity")))
+        except ValueError as exc:
+            raise SourceMismatch("runtime identity changed") from exc
         return _object(envelope.get("result"))
 
     def pull(self, repo: str, number: int) -> dict:
@@ -100,20 +107,55 @@ class Portfolio:
             "sample_counts": counts,
         }
         if catalog is not None:
-            report["capacity"] = capacity_window(ordered, catalog)
+            try:
+                report["capacity"] = capacity_window(ordered, catalog)
+            except (ValueError, TypeError, KeyError):
+                report["capacity"] = {"status": "unavailable", "scope_checks": [], "reserved": False}
         if not ordered:
             decision = Decision(Action.WAIT, "no candidate in Bureau sample")
         else:
             action, task, row = ordered[0]
             report.update(task_id=task, native_action=action)
             if action == "verify":
-                decision = self.bound_pr(row, report)
+                decision = self._verification(ordered, report)
             elif action in ("continue", "check_existing", "check_handoff"):
                 decision = Decision(Action.RECONCILE, "recover native run and delivery before pickup")
             else:
                 decision = Decision(Action.WAIT, "needs live scope, route and pickup admission")
         report["decision"] = asdict(decision)
         return report
+
+    def _verification(self, ordered: list[tuple], report: dict) -> Decision:
+        # Keep the first blocker visible. Rotate two alternatives per wake.
+        rows = [r for a, _, r in ordered if a == "verify"]
+        alternatives = rows[1:]
+        start = getattr(self, "_offset", 0) % max(1, len(alternatives))
+        candidates = [rows[0], *(alternatives[start:] + alternatives[:start])[:2]]
+        deferred = []
+        first = None
+        for index, row in enumerate(candidates):
+            result = {"task_id": row["task_id"]}
+            try:
+                decision = self.bound_pr(row, result)
+            except SourceMismatch:
+                raise
+            except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                if len(rows) == 1:
+                    raise
+                decision = Decision(Action.WAIT, type(exc).__name__)
+            if index:
+                self._offset = start + index
+            if decision.action in (Action.VERIFY, Action.REVIEW):
+                report.update(result)
+                if deferred:
+                    report["deferred"] = deferred
+                return decision
+            if first is None:
+                first = result, decision
+            deferred.append({"task_id": row["task_id"], "reason": decision.reason})
+        assert first is not None
+        report.update(first[0], deferred=deferred)
+        return first[1]
 
     def bound_pr(self, row: dict, report: dict) -> Decision:
         run_id = row.get("last_run")
@@ -167,7 +209,7 @@ def capacity_window(ordered: list[tuple], catalog: dict) -> dict:
     free: dict[str, int] = {}
     groups = set()
     for route in routes:
-        if not (route.catalog_current and route.runtime_status == "available"
+        if not (route.writer_candidate and route.catalog_current and route.runtime_status == "available"
                 and route.zero_marginal_policy and route.authority_role == "scoped_writer"):
             continue
         required = set()

@@ -40,6 +40,37 @@ class NativeReads(Portfolio):
 
 
 class TestPortfolio(unittest.TestCase):
+    def test_bad_optional_capacity_never_hides_existing_work(self):
+        report = NativeReads().scan(catalog={"schema_version": 1})
+        self.assertEqual(report["capacity"]["scope_checks"], [])
+        self.assertEqual(report["capacity"]["status"], "unavailable")
+        self.assertEqual(report["decision"]["action"], Action.VERIFY)
+
+    def test_bounded_rotation_and_source_drift(self):
+        from moneypenny.portfolio import SourceMismatch
+
+        class Blocked(NativeReads):
+            def read(self, *args):
+                data = super().read(*args)
+                if args[0] == "what-now":
+                    data["items"][:0] = [dict(self.row, task_id=f"T-{n}") for n in range(3)]
+                    data["sample_counts"]["verify"] = 4
+                return data
+
+        p = Blocked()
+        first = p.scan()
+        self.assertEqual(len(first["deferred"]), 3)
+        second = p.scan()
+        self.assertEqual(second["task_id"], T)
+        self.assertEqual(second["deferred"][0]["task_id"], "T-0")
+        self.assertEqual(second["decision"]["action"], Action.VERIFY)
+        self.assertEqual(p.pull_calls, 1)
+        from unittest.mock import patch
+        with patch.object(p, "bound_pr", side_effect=SourceMismatch()) as bound:
+            with self.assertRaises(SourceMismatch):
+                p.scan()
+            bound.assert_called_once()
+
     def test_existing_beats_new_and_partial_is_reported(self):
         r = NativeReads().scan()
         self.assertEqual((r["task_id"], r["decision"]["action"]), (T, Action.VERIFY))
@@ -152,6 +183,7 @@ class TestPortfolio(unittest.TestCase):
                     payg_fallback_allowed=False, credits_allowed=False)
         usage = dict(max_concurrency=1, active_sessions=0)
         route = dict(enabled=True, quota_pools=["shared"], authority_role="scoped_writer",
+                     contrast_only=False, review_only=False, scoped_writer_capable=True,
                      runtime_admission={"status": "available"})
         catalog = dict(schema_version=2, validation=dict(valid=True, catalog_sha256="b" * 64),
                        catalog_fresh=True, state_available=True, state_status="current",
@@ -162,6 +194,10 @@ class TestPortfolio(unittest.TestCase):
         r = capacity_window(ordered, catalog)
         self.assertEqual(r["scope_checks"], ["B-OLD"])
         self.assertFalse(r["reserved"])
+        a, b = catalog["models"][0]["routes"]
+        a["contrast_only"] = b["review_only"] = True
+        self.assertEqual(capacity_window(ordered, catalog)["scope_checks"], [])
+        a["contrast_only"] = b["review_only"] = False
         usage["active_sessions"] = 1
         self.assertEqual(capacity_window(ordered, catalog)["scope_checks"], [])
         usage["active_sessions"] = 0

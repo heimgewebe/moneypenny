@@ -71,17 +71,20 @@ def main() -> int:
                 try:
                     catalog = None
                     if args.capacity:
-                        # Isolated installed module, no shell or user import path.
-                        result = subprocess.run(
-                            [sys.executable, "-I", "-B", "-c",
-                             "import json, grabowski_coding_agent_router as r; "
-                             "print(json.dumps(r.grabowski_coding_agent_catalog()))"],
-                            capture_output=True, check=True, timeout=30)
-                        if len(result.stdout) > 2_000_000:
-                            raise ValueError("oversized catalog")
-                        catalog = json.loads(result.stdout)
-                        if not isinstance(catalog, dict):
-                            raise ValueError("invalid catalog")
+                        try:
+                            # Isolated installed module, no shell or user import path.
+                            result = subprocess.run(
+                                [sys.executable, "-I", "-B", "-c",
+                                 "import json, grabowski_coding_agent_router as r; "
+                                 "print(json.dumps(r.grabowski_coding_agent_catalog()))"],
+                                capture_output=True, check=True, timeout=30)
+                            if len(result.stdout) > 2_000_000:
+                                raise ValueError("oversized catalog")
+                            catalog = json.loads(result.stdout)
+                            if not isinstance(catalog, dict):
+                                raise ValueError("invalid catalog")
+                        except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+                            catalog = {}  # No scope checks. Existing work can still be verified.
                     record = portfolio.scan(catalog=catalog)
                 except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
                     record = {"advisory_only": True, "dispatch_authorized": False,
