@@ -65,7 +65,7 @@ def _zero_policy(pool: dict) -> bool:
             and pool["marginal_cost_usd"] == 0)
 
 
-def parse_native_catalog(document: dict) -> tuple[RouteObservation, ...]:
+def parse_native_catalog(document: dict, *, available_only: bool = False) -> tuple[RouteObservation, ...]:
     """Project only bounded route metadata from the existing Grabowski catalog."""
     d = _object(document)
     if d.get("schema_version") != 2 or _object(d.get("validation")).get("valid") is not True:
@@ -96,15 +96,20 @@ def parse_native_catalog(document: dict) -> tuple[RouteObservation, ...]:
                 raise ValueError("unknown enablement")
             if not route["enabled"]:
                 continue
+            status = _text(_object(route.get("runtime_admission")).get("status"))
+            if status not in {"available", "degraded", "unavailable", "not_applicable"}:
+                raise ValueError("unknown route admission state")
+            # Scope checks need no pool evidence from an excluded route.
+            # Keep global identity checks and full inventory validation strict.
             pool_ids = route.get("quota_pools")
+            if available_only and status in {"unavailable", "not_applicable"} and pool_ids == []:
+                _text(route.get("authority_role"))
+                continue
             if not isinstance(pool_ids, list) or not pool_ids or len(pool_ids) > 16:
                 raise ValueError("unknown quota-pool binding")
             ids = tuple(_text(x) for x in pool_ids)
             if len(set(ids)) != len(ids) or any(x not in pools for x in ids):
                 raise ValueError("invalid quota-pool binding")
-            status = _text(_object(route.get("runtime_admission")).get("status"))
-            if status not in {"available", "degraded", "unavailable", "not_applicable"}:
-                raise ValueError("unknown route admission state")
             role = _text(route.get("authority_role"))
             result.append(RouteObservation(rid, provider, role, status, ids,
                                             all(_zero_policy(_object(pools[x])) for x in ids),

@@ -6,6 +6,9 @@ is an execution grant. Missing evidence can only result in a hold.
 from __future__ import annotations
 
 from dataclasses import asdict
+from hashlib import sha256
+
+from .service import diagnostic
 import json
 from pathlib import Path
 import re
@@ -29,20 +32,29 @@ def _json(argv: list[str]) -> dict:
 
 
 class Portfolio:
-    def __init__(self, executable: Path, gh: Path, pins: Pins):
+    def __init__(self, executable: Path, gh: Path, pins: Pins, *, gh_sha256: str | None = None):
         if not all(p.is_absolute() and p.is_file() for p in (executable, gh)):
             raise ValueError("absolute Bureau and gh launchers required")
-        self.gh, self.pins = gh, pins
+        self.gh, self.pins = gh.resolve(strict=True), pins
+        if gh_sha256 is None and not self.gh.is_relative_to("/nix/store"):
+            raise SourceMismatch("explicit GitHub CLI hash required outside the Nix store")
+        self.gh_sha256 = (_digest(gh_sha256) if gh_sha256 is not None
+                          else sha256(self.gh.read_bytes()).hexdigest())
         self.client = BureauReadClient(executable, pins, timeout=20)
 
     def read(self, *args: str) -> dict:
         return _object(self.client.full(*args)["result"])
 
     def pull(self, repo: str, number: int) -> dict:
+        if sha256(self.gh.read_bytes()).hexdigest() != self.gh_sha256:
+            raise SourceMismatch("GitHub CLI changed")
         return _json([str(self.gh), "pr", "view", str(number), "--repo", repo,
                       "--json", "url,number,state,headRefOid,mergeCommit,isDraft"])
 
     def scan(self, *, catalog: dict | None = None) -> dict:
+        if self.pins.follow_manifest is not None:
+            self.client.begin_scan()
+            self.pins = self.client.pins
         data = self.read("what-now", "--brief", "--limit", "100")
         rows = data.get("items")
         counts = _object(data.get("sample_counts"))
@@ -74,8 +86,17 @@ class Portfolio:
         if catalog is not None:
             try:
                 report["capacity"] = capacity_window(ordered, catalog)
-            except (ValueError, TypeError, KeyError):
-                report["capacity"] = {"status": "unavailable", "scope_checks": [], "reserved": False}
+            except (ValueError, TypeError, KeyError) as exc:
+                report["capacity"] = {"status": "unavailable", "scope_checks": [],
+                                      "reason": diagnostic(exc), "reserved": False}
+        leading = next((a for a in _RANK if counts.get(a, 0)), None)
+        if (data["sample_truncated"] or (leading is not None and
+                counts[leading] > sum(a == leading for a, _, _ in ordered))):
+            report["native_action"] = leading
+            report["decision"] = asdict(Decision(Action.RECONCILE, "incomplete leading cohort"))
+            if "capacity" in report:
+                report["capacity"]["scope_checks"] = []
+            return report
         if not ordered:
             decision = Decision(Action.WAIT, "no candidate in Bureau sample")
         else:
@@ -87,6 +108,7 @@ class Portfolio:
                 decision = Decision(Action.RECONCILE, "recover native run and delivery before pickup")
             else:
                 decision = Decision(Action.WAIT, "needs live scope, route and pickup admission")
+        self.pins.check_manifest()
         report["decision"] = asdict(decision)
         return report
 
@@ -105,19 +127,15 @@ class Portfolio:
             except SourceMismatch:
                 raise
             except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
-                if len(rows) == 1:
-                    raise
-                decision = Decision(Action.WAIT, type(exc).__name__)
+                decision = Decision(Action.RECONCILE, diagnostic(exc))
             if index:
                 self._offset = start + index
-            if decision.action in (Action.VERIFY, Action.REVIEW):
-                report.update(result)
-                if deferred:
-                    report["deferred"] = deferred
-                return decision
-            if first is None:
+            if index:
+                report.setdefault("alternatives", []).append(dict(result, decision=asdict(decision)))
+            else:
                 first = result, decision
-            deferred.append({"task_id": row["task_id"], "reason": decision.reason})
+            if decision.action not in (Action.VERIFY, Action.REVIEW):
+                deferred.append({"task_id": row["task_id"], "reason": decision.reason})
         assert first is not None
         report.update(first[0], deferred=deferred)
         return first[1]
@@ -176,7 +194,7 @@ def capacity_window(ordered: list[tuple], catalog: dict) -> dict:
     """
     from .coordination_evidence import parse_native_catalog, _zero_policy
 
-    routes = parse_native_catalog(catalog)
+    routes = parse_native_catalog(catalog, available_only=True)
     pools = _object(catalog.get("quota_pools"))
     runtime = _object(catalog.get("quota_pool_runtime"))
     free: dict[str, int] = {}

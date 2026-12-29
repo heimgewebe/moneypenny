@@ -20,6 +20,21 @@ class Source(Protocol):
     def reconcile(self) -> Iterable[Wake]: ...
 
 
+def diagnostic(exc: Exception) -> str:
+    """Bounded operator hints without argv, paths, response bodies or credentials."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "native read timed out"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"native read exited with status {exc.returncode}"
+    if isinstance(exc, OSError):
+        return f"native I/O failed (errno {exc.errno})"
+    if isinstance(exc, ValueError):
+        if type(exc).__name__ == "SourceMismatch":
+            return "source identity changed; check launcher, release, manifest, gh and StateStore"
+        return "invalid native response or unexpected schema"
+    return "unexpected response type"
+
+
 def observe_one(coordinator: Coordinator, wake: Wake, report: Callable[[Wake, Result], None]) -> bool:
     """A broken advisory read cannot starve the next task. Never swallow effects."""
     try:
@@ -27,7 +42,7 @@ def observe_one(coordinator: Coordinator, wake: Wake, report: Callable[[Wake, Re
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         if not coordinator.advisory_only:
             raise
-        logging.warning("task observation unavailable (%s) for %s", type(exc).__name__, wake.task_id)
+        logging.warning("task %s: %s (%s)", wake.task_id, diagnostic(exc), type(exc).__name__)
         return False
     report(wake, result)
     return True
@@ -69,6 +84,6 @@ def serve(
         except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
             if not coordinator.advisory_only:
                 raise
-            logging.warning("read failed (%s), scheduling full rescan", type(exc).__name__)
+            logging.warning("%s (%s), scheduling full rescan", diagnostic(exc), type(exc).__name__)
             stop.wait(min(60, max(5, reconciliation_seconds)))
             next_scan = clock()

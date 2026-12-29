@@ -117,6 +117,54 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.event = Wake("event-1", "TASK-EXAMPLE")
 
+    def test_planner_account_never_supplies_worker_authority(self):
+        s = ready()
+        own = replace(s.routes[0], account_binding=s.planner_account)
+        a = Authority(ready(routes=(own,)))
+        c = self.active(a)
+        self.assertEqual(c.handle(self.event).decision.action, Action.WAIT)
+        self.assertEqual((c.model.calls, a.calls), (0, []))
+        other = replace(s.routes[0], route_id="agent-b")
+        a.snapshot = ready(routes=(own, other))
+        self.assertEqual(planning_id(a.snapshot), planning_id(ready(routes=(other,))))
+        self.assertEqual(c.handle(self.event).decision.action, Action.WAIT)
+        self.assertNotIn("apply", a.calls)
+        self.assertEqual(a.effects, {})
+
+        self.assertEqual(c.model.calls, 1)
+        a.snapshot = ready(routes=(other,))
+        good = self.active(a)
+        good.model.decision = Decision(Action.DISPATCH, "eligible", "agent-b")
+        self.assertIs(good.handle(self.event).receipt.outcome, Outcome.CONFIRMED)
+
+    def test_claim_type_drift_cannot_prepare(self):
+        class Drift(Authority):
+            def read(self, task_id):
+                s = super().read(task_id)
+                return replace(s, claim=replace(s.claim, attempt=True)) if self.active else s
+        a = Drift(ready())
+        c = self.active(a)
+        self.assertEqual(c.handle(self.event).decision.action, Action.WAIT)
+        self.assertEqual((c.model.calls, a.effects), (0, {}))
+
+    def test_equal_but_invalid_slot_on_reread_prevents_intent(self):
+        for changed_at in (2, 3):
+            with self.subTest(read=changed_at):
+                class Drift(Authority):
+                    reads = 0
+
+                    def read(self, task_id):
+                        self.reads += 1
+                        s = super().read(task_id)
+                        if self.reads == changed_at:
+                            return replace(s, routes=(replace(s.routes[0], available_slots=True),))
+                        return s
+                a = Drift(ready())
+                c = self.active(a)
+                self.assertEqual(c.handle(self.event).decision.action, Action.WAIT)
+                self.assertEqual(c.model.calls, int(changed_at == 3))
+                self.assertEqual(a.effects, {})
+
     def test_existing_merge_is_verification_not_new_dispatch(self):
         a = Authority(ready(merged=True))
         result = Coordinator(a, "dot").handle(self.event)
@@ -140,7 +188,10 @@ class Tests(unittest.TestCase):
         c = self.active(a)
         self.assertEqual(c.handle(self.event).receipt.outcome, Outcome.UNKNOWN)
         self.assertIsNotNone(a.active)
-        self.assertEqual(Coordinator(a, "penny", advisory_only=False).handle(self.event).decision.action, Action.WAIT)
+        again = Coordinator(a, "penny", advisory_only=False).handle(self.event)
+        self.assertEqual(again.decision.action, Action.RECONCILE)
+        self.assertIs(again.receipt.outcome, Outcome.UNKNOWN)
+        self.assertIsNotNone(a.active)
         self.assertEqual(a.calls.count("apply"), 1)
 
     def test_advisory_cannot_claim_or_infer(self):
@@ -451,6 +502,15 @@ class Tests(unittest.TestCase):
         a = Lost(ready())
         r = self.active(a).handle(self.event)
         self.assertEqual((r.decision.action, r.receipt.outcome), (Action.RECONCILE, Outcome.UNKNOWN))
+        retained = a.active
+        self.assertIsNotNone(retained)
+        for owner in ("penny", "dot"):
+            again = self.active(a, owner).handle(self.event)
+            self.assertEqual(again.decision.action, Action.RECONCILE)
+            self.assertEqual(again.receipt, a.effects[operation_id(a.snapshot)])
+            self.assertIs(again.receipt.outcome, Outcome.HELD)
+            self.assertIs(a.active, retained)
+        self.assertEqual(a.calls.count("acquire"), 1)
         for owner in ("penny", "dot"):
             a.active = None
             a.snapshot = replace(a.snapshot, planner_policy=owner)

@@ -28,7 +28,7 @@ class NativeReads(Portfolio):
     def read(self, *args):
         if args[0] == "what-now":
             return dict(schema_version=1, advisory_only=True, projection="brief",
-                        sample_truncated=False, sample_counts={"verify": 3, "check_new": 1},
+                        sample_truncated=False, sample_counts={"verify": 1, "check_new": 1},
                         items=[dict(task_id="A-NEW", action="check_new"), self.row])
         assert args == ("run", RUN, "--progress")
         return dict(self.run)
@@ -61,9 +61,11 @@ class TestPortfolio(unittest.TestCase):
         first = p.scan()
         self.assertEqual(len(first["deferred"]), 3)
         second = p.scan()
-        self.assertEqual(second["task_id"], T)
+        self.assertEqual(second["task_id"], "T-0")
         self.assertEqual(second["deferred"][0]["task_id"], "T-0")
-        self.assertEqual(second["decision"]["action"], Action.VERIFY)
+        self.assertEqual(second["decision"]["action"], Action.RECONCILE)
+        self.assertEqual(second["alternatives"][0]["task_id"], T)
+        self.assertEqual(second["alternatives"][0]["decision"]["action"], Action.VERIFY)
         self.assertEqual(p.pull_calls, 2)
         from unittest.mock import patch
         with patch.object(p, "bound_pr", side_effect=SourceMismatch()) as bound:
@@ -74,7 +76,19 @@ class TestPortfolio(unittest.TestCase):
     def test_existing_beats_new_and_partial_is_reported(self):
         r = NativeReads().scan()
         self.assertEqual((r["task_id"], r["decision"]["action"]), (T, Action.VERIFY))
-        self.assertTrue(r["partial_sample"])
+        self.assertFalse(r["partial_sample"])
+
+        class Partial(NativeReads):
+            def read(self, *args):
+                data = super().read(*args)
+                data["sample_counts"]["verify"] = 3
+                return data
+        incomplete = Partial()
+        hold = incomplete.scan()
+        self.assertTrue(hold["partial_sample"])
+        self.assertEqual(hold["decision"]["action"], Action.RECONCILE)
+        self.assertNotIn("task_id", hold)
+        self.assertEqual(incomplete.pull_calls, 0)
         self.assertEqual(r["criteria"], {"live": "unknown"})
         self.assertFalse(r["dispatch_authorized"] or r["source_complete_for_effects"])
 
@@ -84,8 +98,7 @@ class TestPortfolio(unittest.TestCase):
         self.assertEqual(p.scan()["decision"]["action"], Action.RECONCILE)
         self.assertEqual(p.pull_calls, 0)
         p.run["task_id"] = "OTHER-TASK"
-        with self.assertRaises(ValueError):
-            p.scan()
+        self.assertEqual(p.scan()["decision"]["action"], Action.RECONCILE)
 
     def test_changed_head_or_location(self):
         for change in (dict(headRefOid="b" * 40), dict(url="https://github.com/x/y/pull/12")):
@@ -106,6 +119,60 @@ class TestPortfolio(unittest.TestCase):
                 self.run["state"] = "closed"
                 return super().pull(*args)
         self.assertEqual(Race().scan()["decision"]["action"], Action.RECONCILE)
+
+    def test_follow_release_only_at_scan_boundary(self):
+        from tempfile import TemporaryDirectory
+        from hashlib import sha256
+        from moneypenny.bureau import SourceMismatch
+        with TemporaryDirectory() as root:
+            manifest = Path(root) / "manifest"
+            launcher = Path(root) / "bureau"
+            def release(commit):
+                import json
+                raw = json.dumps(dict(kind="bureau_runtime_deployment", schema_version=1,
+                                      source_commit=commit, package_tree_sha256="b" * 64,
+                                      launcher_path=str(launcher))).encode()
+                manifest.write_bytes(raw)
+                return dict(kind="bureau_runtime_identity", module=dict(source_kind="immutable-release"),
+                            state=dict(available=True, path="/state", integrity="ok", schema_version=7),
+                            manifest=dict(valid=True, path=str(manifest), sha256=sha256(raw).hexdigest(),
+                                          source_commit=commit, package_tree_sha256="b" * 64,
+                                          observed_package_tree_sha256="b" * 64))
+            initial = release(SHA)
+            a = Pins("a" * 64, "", "", Path("/state"), manifest).for_scan(launcher)
+            a.verify(initial)
+            changed = release("e" * 40)
+            with self.assertRaises(SourceMismatch):
+                a.verify(initial)
+            b = a.for_scan(launcher)
+            b.verify(changed)
+            with self.assertRaises(SourceMismatch):
+                b.verify(initial)
+            changed["manifest"]["observed_package_tree_sha256"] = "0" * 64
+            with self.assertRaises(ValueError):
+                b.verify(changed)
+            with self.assertRaises(SourceMismatch):
+                b.for_scan(Path("/wrong"))
+
+    def test_changed_gh_rejected_before_first_pull(self):
+        from tempfile import TemporaryDirectory
+        from hashlib import sha256
+        from moneypenny.bureau import SourceMismatch
+        with TemporaryDirectory() as root:
+            gh = Path(root) / "gh"
+            gh.write_bytes(b"first")
+            with self.assertRaises(SourceMismatch):
+                Portfolio(gh, gh, NativeReads().pins)
+            p = Portfolio(gh, gh, NativeReads().pins, gh_sha256=sha256(b"first").hexdigest())
+            gh.write_bytes(b"second")
+            with self.assertRaises(SourceMismatch):
+                p.pull("example/repo", 1)
+
+    def test_bounded_error_does_not_log_command(self):
+        from moneypenny.service import diagnostic
+        message = diagnostic(subprocess.CalledProcessError(7, ["gh", "private-argument"]))
+        self.assertIn("7", message)
+        self.assertNotIn("private-argument", message)
 
     def test_runtime_pins(self):
         pins = NativeReads().pins
@@ -194,6 +261,20 @@ class TestPortfolio(unittest.TestCase):
         r = capacity_window(ordered, catalog)
         self.assertEqual(r["scope_checks"], ["B-OLD"])
         self.assertFalse(r["reserved"])
+        from moneypenny.coordination_evidence import parse_native_catalog
+        offline = dict(route, route="offline", quota_pools=[],
+                       runtime_admission={"status": "unavailable"})
+        catalog["models"].append(dict(provider_family="other", routes=[offline]))
+        self.assertEqual(capacity_window(ordered, catalog), r)
+        with self.assertRaises(ValueError):
+            parse_native_catalog(catalog)
+        offline["runtime_admission"]["status"] = "available"
+        with self.assertRaises(ValueError):
+            capacity_window(ordered, catalog)
+        offline.update(route="one", runtime_admission={"status": "unavailable"})
+        with self.assertRaises(ValueError):
+            capacity_window(ordered, catalog)
+        catalog["models"].pop()
         a, b = catalog["models"][0]["routes"]
         a["contrast_only"] = b["review_only"] = True
         self.assertEqual(capacity_window(ordered, catalog)["scope_checks"], [])
@@ -247,5 +328,6 @@ class TestPortfolio(unittest.TestCase):
     def test_invalid_merge_never_verifies(self):
         p = NativeReads()
         p.pr.update(mergeCommit={"oid": "not-a-commit"})
-        with self.assertRaises(ValueError):
-            p.scan()
+        result = p.scan()
+        self.assertEqual(result["decision"]["action"], Action.RECONCILE)
+        self.assertIn("invalid native response", result["decision"]["reason"])

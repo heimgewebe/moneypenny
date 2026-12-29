@@ -18,7 +18,7 @@ from .frontier import read_frontier
 from .bureau import Pins, BureauReadClient, BureauEventSource, ReadOnlyAuthority
 from .coordination_evidence import prepare_claim_expectation
 from .core import Coordinator
-from .service import observe_one, serve
+from .service import diagnostic, observe_one, serve
 
 
 def main() -> int:
@@ -33,9 +33,14 @@ def main() -> int:
     mode.add_argument("--resource", action="append")
     mode.add_argument("--portfolio", action="store_true", help="rank native work and reconcile the leading bound PR")
     watch.add_argument("--gh", type=Path)
+    watch.add_argument("--gh-sha256")
+    watch.add_argument("--grabowski-python", type=Path,
+                       help="absolute operator interpreter for the inventory CLI")
     watch.add_argument("--capacity", action="store_true", help="read installed Grabowski capacity for scope checks")
     watch.add_argument("--bureau-sha256")
     watch.add_argument("--bureau-commit")
+    watch.add_argument("--follow-manifest", type=Path,
+                       help="track verified immutable Bureau releases between scans")
     watch.add_argument("--package-sha256")
     watch.add_argument("--state", type=Path)
     watch.add_argument("--once", action="store_true", help="one reconciliation, then exit")
@@ -62,36 +67,47 @@ def main() -> int:
         if not (math.isfinite(args.poll_seconds) and math.isfinite(args.reconcile_seconds)
                 and args.poll_seconds >= 1 and args.reconcile_seconds >= 5):
             parser.error("require finite polling >= 1s and reconciliation >= 5s")
-        if not all((args.bureau_sha256, args.bureau_commit, args.state, args.package_sha256)):
-            parser.error("watch requires --bureau-sha256, --bureau-commit, --package-sha256 and --state")
-        pins = Pins(args.bureau_sha256, args.bureau_commit, args.package_sha256, args.state)
+        if not args.bureau_sha256 or not args.state:
+            parser.error("watch requires --bureau-sha256 and --state")
+        if args.follow_manifest:
+            if args.bureau_commit is not None or args.package_sha256 is not None:
+                parser.error("choose either --follow-manifest or a fixed release")
+        elif not args.bureau_commit or not args.package_sha256:
+            parser.error("provide both release pins or --follow-manifest")
+        pins = Pins(args.bureau_sha256, args.bureau_commit or "", args.package_sha256 or "",
+                    args.state, args.follow_manifest)
         if args.portfolio:
             if not args.gh:
                 parser.error("--portfolio requires --gh")
-            portfolio = Portfolio(args.bureau, args.gh, pins)
+            if args.grabowski_python and not args.grabowski_python.is_absolute():
+                parser.error("--grabowski-python needs an absolute path")
+            portfolio = Portfolio(args.bureau, args.gh, pins, gh_sha256=args.gh_sha256)
             previous, delay = None, args.reconcile_seconds
             while not stop.is_set():
                 try:
                     catalog = None
+                    capacity_error = None
                     if args.capacity:
                         try:
                             # Isolated installed module, no shell or user import path.
                             result = subprocess.run(
-                                [sys.executable, "-I", "-B", "-c",
-                                 "import json, grabowski_coding_agent_router as r; "
-                                 "print(json.dumps(r.grabowski_coding_agent_catalog()))"],
+                                [str(args.grabowski_python or sys.executable), "-I", "-B", "-m",
+                                 "grabowski_coding_agent_router_cli", "inventory"],
                                 capture_output=True, check=True, timeout=30)
                             if len(result.stdout) > 2_000_000:
                                 raise ValueError("oversized catalog")
                             catalog = json.loads(result.stdout)
                             if not isinstance(catalog, dict):
                                 raise ValueError("invalid catalog")
-                        except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+                        except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                            capacity_error = diagnostic(exc)
                             catalog = {}  # No scope checks. Existing work can still be verified.
                     record = portfolio.scan(catalog=catalog)
+                    if capacity_error:
+                        record["capacity"]["reason"] = capacity_error
                 except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
                     record = {"advisory_only": True, "dispatch_authorized": False,
-                              "error": type(exc).__name__, "decision": {"action": "wait"}}
+                              "error": type(exc).__name__, "reason": diagnostic(exc), "decision": {"action": "wait"}}
                 print(json.dumps(record), flush=True)
                 if args.once:
                     return 2 if "error" in record else 0
@@ -100,7 +116,7 @@ def main() -> int:
                 previous = record
                 stop.wait(delay)
             return 0
-        if args.capacity or args.gh:
+        if args.capacity or args.gh or args.gh_sha256 or args.grabowski_python:
             parser.error("capacity and GitHub lookup require --portfolio")
         client = BureauReadClient(args.bureau, pins)
         source = BureauEventSource(client, tuple(args.resource), stop, poll_seconds=args.poll_seconds)
@@ -116,6 +132,7 @@ def main() -> int:
             print(json.dumps({
                 "schema_version": 1, "advisory_only": True,
                 "expected_claim": claim.expected_claim() if claim else None, "dispatch_authorized": False,
+                "bureau_commit": client.pins.commit,
                 "task_id": wake.task_id, "event_id": wake.event_id,
                 "canonical_observation": asdict(observation),
                 "source_complete_for_effects": False,
@@ -129,7 +146,7 @@ def main() -> int:
                     if not observe_one(coordinator, wake, report):
                         successful = False
             except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
-                print(json.dumps({"dispatch_authorized": False, "error": type(exc).__name__}), file=sys.stderr)
+                print(json.dumps({"dispatch_authorized": False, "error": type(exc).__name__, "reason": diagnostic(exc)}), file=sys.stderr)
                 return 2
             return 0 if successful else 2
         serve(coordinator, source, stop, report, reconciliation_seconds=args.reconcile_seconds)

@@ -265,16 +265,33 @@ def operation_id(snapshot: Snapshot) -> str:
     return sha256(canonical.encode()).hexdigest()
 
 
+def _worker(snapshot: Snapshot, route: Route) -> bool:
+    """Compare canonical account bindings supplied by the native authority."""
+    return (route.admissible and isinstance(snapshot.planner_account, str)
+            and snapshot.planner_account and snapshot.planner_account == snapshot.planner_account.strip()
+            and isinstance(route.account_binding, str)
+            and route.account_binding == route.account_binding.strip()
+            and route.account_binding != snapshot.planner_account)
+
+
 def planning_id(snapshot: Snapshot) -> str:
     """Only material opportunities invalidate a settled WAIT. Never use wall time."""
     choices = sorted((r.route_id, r.account_binding, r.available_slots)
-                     for r in snapshot.routes if r.admissible)
+                     for r in snapshot.routes if _worker(snapshot, r))
     material = [operation_id(snapshot), snapshot.revision, snapshot.state, snapshot.terminal,
                 snapshot.active_writer, snapshot.uncertain_delivery, snapshot.open_review,
                 snapshot.merged, snapshot.pr_open, snapshot.acceptance_complete,
                 snapshot.approval_required, snapshot.dependencies_met, snapshot.source_complete,
                 snapshot.planner_account, snapshot.planner_model, snapshot.planner_policy, choices]
     return sha256(json.dumps(material, separators=(",", ":")).encode()).hexdigest()
+
+
+def _unchanged(before: Snapshot, after: Snapshot) -> bool:
+    # Dataclass equality treats bool, int and float as interchangeable.
+    try:
+        return before == after and planning_id(before) == planning_id(after)
+    except (TypeError, ValueError):
+        return False
 
 
 def classify(snapshot: Snapshot) -> Decision | None:
@@ -301,7 +318,10 @@ def classify(snapshot: Snapshot) -> Decision | None:
         return Decision(Action.WAIT, "task not ready")
     if len(set(r.route_id for r in snapshot.routes)) != len(snapshot.routes):
         return Decision(Action.WAIT, "ambiguous execution route")
-    if not any(route.admissible for route in snapshot.routes):
+    if (not isinstance(snapshot.planner_account, str) or not snapshot.planner_account
+            or snapshot.planner_account != snapshot.planner_account.strip()):
+        return Decision(Action.WAIT, "missing or noncanonical planner account")
+    if not any(_worker(snapshot, route) for route in snapshot.routes):
         return Decision(Action.WAIT, "no verified available cost-safe route")
     return None
 
@@ -317,7 +337,7 @@ def allowed(snapshot: Snapshot, decision: Decision) -> bool:
     if decision.action is not Action.DISPATCH:
         return False
     return any(
-        route.route_id == decision.route_id and route.admissible
+        route.route_id == decision.route_id and _worker(snapshot, route)
         for route in snapshot.routes
     )
 
@@ -354,13 +374,25 @@ class Coordinator:
         if self.advisory_only:
             return Result(fixed or Decision(Action.WAIT, "model judgment required"))
 
-        # Observing work never consumes the executor slot, even in active mode.
-        if fixed is not None:
-            return Result(fixed)
+        # A previous owner may still hold the lease. Its durable intent
+        # must remain observable without taking or releasing that lease.
         try:
             key = operation_id(snapshot)
         except ValueError:
-            return Result(Decision(Action.WAIT, "native claim expectation unavailable"))
+            return Result(fixed or Decision(Action.WAIT, "native claim expectation unavailable"))
+        try:
+            prior = self.authority.receipt(key)
+        except _TRANSPORT_ERRORS:
+            return Result(Decision(Action.RECONCILE, "prior receipt unavailable"))
+        if prior is not None:
+            if not isinstance(prior, Receipt) or not prior.bound(key):
+                return Result(Decision(Action.RECONCILE, "receipt identity mismatch"))
+            if fixed is not None and prior.outcome in (Outcome.CONFIRMED, Outcome.NOT_STARTED):
+                return Result(fixed, prior)
+            return Result(Decision(Action.RECONCILE, "recorded decision; do not redispatch"), prior)
+        if fixed is not None:
+            return Result(fixed)
+        # Recheck under the fence below. Absence above never grants admission.
         fence = self.authority.acquire(snapshot.task_id, snapshot.revision, self.owner)
         if (
             not isinstance(fence, Fence) or not fence.current() or fence.owner != self.owner
@@ -371,7 +403,8 @@ class Coordinator:
         try:
             current = self.authority.read(wake.task_id)
             if (
-                current != snapshot or not fence.current() or self.authority.revalidate(fence) is not True
+                not _unchanged(snapshot, current) or classify(current) is not None
+                or not fence.current() or self.authority.revalidate(fence) is not True
             ):
                 return Result(Decision(Action.WAIT, "source/fence changed; re-read on next wake"))
             try:
@@ -459,7 +492,10 @@ class Coordinator:
 
             # Re-read again after possible model latency, and ask authority to
             # validate the exact fence atomically inside apply as well.
-            if self.authority.read(wake.task_id) != current or not fence.current() or self.authority.revalidate(fence) is not True:
+            fresh = self.authority.read(wake.task_id)
+            # Python equality alone cannot distinguish True from a one-slot integer.
+            if (not _unchanged(current, fresh) or not allowed(fresh, decision)
+                    or not fence.current() or self.authority.revalidate(fence) is not True):
                 return Result(Decision(Action.WAIT, "source/fence changed before effect"))
             # The atomic admission belongs to Bureau. A missing executor
             # reply or a new lease generation never reopens this transaction.

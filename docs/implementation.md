@@ -86,7 +86,7 @@ The reconciliation scan runs periodically even during a continuous wake stream.
    contracts and real protected effects are tested. Acceptance requires a
    real delivered Bureau task with verified result, restart and takeover.
 
-## Native event reader (candidate integration)
+## Native event reader
 
 The Bureau coordination read contract provides exact TaskSpec revision and
 operational observation digest, plus bounded committed event pages with
@@ -97,7 +97,7 @@ seen again. Event pages and a small process-local pending deque are hints;
 there is no second durable cursor, queue or task state.
 
 ```sh
-PYTHONPATH=src python3 -m moneypenny watch --resource repo.magic --once --bureau "$BUREAU" \
+PYTHONPATH=src python3 -m moneypenny watch --resource repo.example --once --bureau "$BUREAU" \
   --bureau-sha256 "$LAUNCHER_SHA" --bureau-commit "$RELEASE" \
   --package-sha256 "$PACKAGE_SHA" --state "$STATE"
 ```
@@ -123,8 +123,8 @@ The next native claim attempt is part of the observed operational digest even
 when the TaskSpec revision has not changed. The provisionally prepared
 claim expectation binds task identity, exact TaskSpec revision/digest, expected
 prior state and attempt. It is not sent to an unsupported pickup API. The
-existing Bureau claim commit already provides CAS on those fields. An optional caller-bound expectation
-still needs deployed Grabowski support. A client must never silently omit it.
+existing Bureau claim commit already provides CAS on those fields. Grabowski supports caller-bound expectations.
+A client must never silently omit them.
 
 Route observations come from Grabowski's existing catalog, not a local model
 catalog. Configured zero-marginal policy and advisory runtime availability never
@@ -132,6 +132,30 @@ imply provider cost exclusion or execution authority. Explicitly bound merged
 PR evidence yields verification advice, not a second implementation or a
 fabricated completed task.
 
+
+## Following a release
+
+For supervised reads, replace the fixed --bureau-commit and --package-sha256
+pair with --follow-manifest /absolute/path/to/deployment-manifest.json.
+The operator still fixes the launcher hash and StateStore path. A different
+launcher must be reviewed separately. Only a new scan may select a new
+release. Each read checks that the same manifest is still active. A full
+identity check verifies the immutable release, observed package digest,
+database integrity and schema. The watch reports the observed commit.
+Do not use the advisory reader as a claim or execution gate.
+
+Use --gh-sha256 for an operator-pinned GitHub CLI. An immutable Nix store
+executable can be bound at startup. Both PR reads verify the binary digest.
+A partial leading cohort or truncated sample requests reconciliation. A
+rotating window of up to two alternatives supplies additional observations
+without displacing the first item. The report is not a work queue.
+
+A live lease cannot hide a retained dispatch intent. Look up the exact
+attempt before acquisition and again under the lease. A held or uncertain
+receipt requires readback. Bureau must exclude unresolved earlier attempts.
+The native authority must supply common canonical account bindings and
+atomically validate the selected route, owner and shared capacity at launch.
+An advisory subscription check never establishes that authority.
 
 ## Global planning with deployed native contracts
 
@@ -154,7 +178,7 @@ state and whether the native sample is incomplete. An issue mention or a
 caller-supplied PR never substitutes for this chain. This is a read decision.
 Repeated observations may select the same unfinished run. There is no claim,
 fair scheduling of concurrent assignments, model inference or acceptance write.
-The scoped event reader remains a separate read mode for Bureau's candidate
+The scoped event reader remains a separate read mode for Bureau's deployed
 API. Unknown events advance the raw cursor, while regular scans recover
 membership changes. A full scan has a bounded retry delay after read failure.
 
@@ -168,8 +192,10 @@ the budget owner must block unresolved invocations for that effect. Neither
 a locally well-formed usage string nor a valid client hash proves settlement.
 The gateway and end-to-end handover remain outstanding.
 
-Run the portfolio with --capacity under the installed Grabowski interpreter
-to size a read-only window of scope checks. Existing work precedes new work.
+Run the portfolio with --capacity and --grabowski-python /absolute/operator/python3
+to size a read-only window of scope checks via the native inventory CLI.
+When omitted, the interpreter defaults to the current interpreter. An unavailable
+inventory produces a bounded diagnostic and no scope checks. Existing work precedes new work.
 Models on the same pool draw from the same headroom, including parent pools.
 The result is a planning estimate. A selected task still needs live scope and
 capability checks. No execution route, grant or slot has been reserved.

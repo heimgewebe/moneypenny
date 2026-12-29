@@ -252,9 +252,39 @@ class Pins:
     commit: str
     package: str
     state: Path
+    follow_manifest: Path | None = None
+    scan_digest: str | None = None
+
+    def for_scan(self, executable: Path) -> Pins:
+        path = self.follow_manifest
+        if path is None:
+            return self
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            raise SourceMismatch("invalid deployment manifest path")
+        raw = path.read_bytes()
+        manifest = _object(json.loads(raw))
+        commit = manifest.get("source_commit")
+        if (manifest.get("kind") != "bureau_runtime_deployment"
+                or type(manifest.get("schema_version")) is not int
+                or manifest["schema_version"] != 1
+                or manifest.get("launcher_path") != str(executable)
+                or not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit)):
+            raise SourceMismatch("invalid deployment manifest")
+        return Pins(self.launcher, commit, _digest(manifest.get("package_tree_sha256")),
+                    self.state, path, sha256(raw).hexdigest())
+
+    def check_manifest(self) -> None:
+        path = self.follow_manifest
+        if path is not None and (not self.scan_digest or path.is_symlink() or not path.is_file()
+                                 or sha256(path.read_bytes()).hexdigest() != self.scan_digest):
+            raise SourceMismatch("deployment changed during scan")
 
     def verify(self, identity: dict) -> None:
         m = _object(identity.get("manifest"))
+        self.check_manifest()
+        if self.follow_manifest is not None and (
+                m.get("sha256") != self.scan_digest or m.get("path") != str(self.follow_manifest)):
+            raise SourceMismatch("unexpected active manifest")
         module = _object(identity.get("module"))
         state = _object(identity.get("state"))
         if (identity.get("kind") != "bureau_runtime_identity"
@@ -280,12 +310,19 @@ class BureauReadClient:
         self.executable, self.timeout, self.pins = executable, timeout, pins
         self._identity: dict | None = None
 
+    def begin_scan(self) -> None:
+        if self.pins.follow_manifest is not None:
+            self._identity = None
+            self.pins = self.pins.for_scan(self.executable)
+
     def _checked(self, *args: str) -> tuple[subprocess.CompletedProcess, dict]:
+        self.pins.check_manifest()
         if sha256(self.executable.read_bytes()).hexdigest() != _digest(self.pins.launcher):
             raise SourceMismatch("unexpected Bureau executable")
         proc = subprocess.run([str(self.executable), "--json-envelope", "--state-db",
                                str(self.pins.state), *args],
                               capture_output=True, text=True, timeout=self.timeout)
+        self.pins.check_manifest()
         if len(proc.stdout.encode()) > 2_000_000:
             raise ValueError("oversized reply")
         envelope = _object(json.loads(proc.stdout))
@@ -401,6 +438,8 @@ class BureauEventSource:
         # Take the stream high water BEFORE the resource scan; tasks created
         # during the scan are seen again from the cursor. Duplicate wakes are
         # harmless, and a process restart scans from the canonical authority.
+        if isinstance(self.client, BureauReadClient):
+            self.client.begin_scan()
         high = self.client.events(Cursor(0, None, 0, 1)).high_water
         boundary = self.client.events(Cursor(high, None, high, 1)) if high is not None else None
         if boundary is not None and boundary.status == "ok" and boundary.after is not None:
