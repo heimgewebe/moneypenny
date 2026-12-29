@@ -49,12 +49,16 @@ def parse_frontier(raw: str) -> tuple[AdvisoryTask, ...]:
     return tuple(result)
 
 
+def validate_resource(resource: str) -> None:
+    if not re.fullmatch(r"repo\.[a-z0-9][a-z0-9._-]{0,80}", resource):
+        raise ValueError("exact repo.* resource required")
+
+
 def read_frontier(executable: Path, resource: str, *, timeout: float = 30) -> tuple[AdvisoryTask, ...]:
     """Run only the known read-only command through an operator-selected absolute launcher."""
     if not executable.is_absolute() or not executable.is_file():
         raise ValueError("explicit existing absolute Bureau launcher required")
-    if not re.fullmatch(r"repo\.[a-z0-9][a-z0-9._-]{0,80}", resource):
-        raise ValueError("exact repo.* resource required")
+    validate_resource(resource)
     result = subprocess.run(
         [str(executable), "--json", "frontier", "--resource", resource],
         check=True, capture_output=True, text=True, timeout=timeout,

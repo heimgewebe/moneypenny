@@ -38,15 +38,22 @@ An unregistered resource is an explicit native failure, not an empty result.
 
 The service loop in `service.py` combines authoritative recovery scans with
 event wakes, including restart reconciliation. `core.py` uses ports for
-canonical source, exclusive coordinator fence, idempotent native action
+canonical source, native resource generation, idempotent native action
 receipt, grant-only budget and model decision. In advisory mode it never
 claims or invokes a model. The mutating path is exercised only through
 synthetic test authorities. A real external authority must supply atomic
 fencing, CAS, intent journaling, effect idempotence and receipt recovery;
-the protocol alone does not establish those guarantees. Unknown delivery
-retains authority for recovery rather than releasing and retrying it. A single
-recorded decision slot per canonical task-state revision is checked before any
-model invocation (not just before applying effects). The native grant owner must
+the protocol alone does not establish those guarantees. Only DISPATCH can prepare an external effect. VERIFY,
+RECONCILE, REVIEW and WAIT are observations. The claim fingerprint binds
+the task and the four native expected-claim fields. The observation digest,
+active writer, delivery status, PR evidence, free capacity and planner policy
+affect planning separately. After commit, recovery follows the original
+Bureau run and dispatch request into Grabowski. A timeout or malformed response
+can trigger a readback only. No local flag or lease expiry permits another
+submission. A release transport error leaves the commit visible and requires a
+generation check. Programming errors still surface.
+
+The native grant owner must
 atomically admit an invocation once per planning ID, return a previously settled
 result for restart/takeover, and refuse a second invocation when its outcome is
 uncertain. This also covers a model returning WAIT (no execution receipt exists)
@@ -57,11 +64,9 @@ The reconciliation scan runs periodically even during a continuous wake stream.
 
 ## Next implementation requirements
 
-1. Register the real repository in Bureau; verify effective runtime resource.
-2. Expose a bounded authoritative Bureau task snapshot with task/revision,
-   already-active execution/PR/review and acceptance evidence. Reuse
-   existing native status/claim contracts. Do not equate frontier advisory
-   eligibility with actual admission.
+1. Keep repo.moneypenny on the registered Bureau resource.
+2. Deploy and verify the bounded Bureau read contract through native release
+   gates. Compare live evidence with the pinned identity before every scan.
 3. Bind a source adapter to committed Bureau event identities, native replay
    and adaptive recovery; add authenticated Dot wake delivery. Prove a
    startup scan catches a lost wake and that two coordinators cannot claim
@@ -92,8 +97,17 @@ seen again. Event pages and a small process-local pending deque are hints;
 there is no second durable cursor, queue or task state.
 
 ```sh
-PYTHONPATH=src python3 -m moneypenny watch --bureau /absolute/path/to/authorized/bureau --resource repo.magic --once
+PYTHONPATH=src python3 -m moneypenny watch --resource repo.magic --once --bureau "$BUREAU" \
+  --bureau-sha256 "$LAUNCHER_SHA" --bureau-commit "$RELEASE" \
+  --package-sha256 "$PACKAGE_SHA" --state "$STATE"
 ```
+
+Both modes verify the launcher, release commit, installed package and exact
+StateStore. Fast reads use an explicit state path, the last full identity,
+the deployment manifest digest before and after each read, and a matching
+package version and schema in both projections. Frontier refreshes the full
+identity each scan. An active run is sufficient to recommend reconciliation.
+Any displayed expected_claim is provisional and never grants execution.
 
 Omit --once for supervised read-only monitoring, with adaptive bounded poll and
 reconciliation intervals. This requires Bureau's new coordination-snapshot
@@ -133,7 +147,8 @@ python3 -m moneypenny watch --portfolio --once --bureau "$BUREAU" --gh "$GH" \
 
 This path reads what-now --brief and retains native order within priority
 groups. It checks the leading verification run, its exact external GitHub
-binding, the current PR head and disposition, then reads the same run again.
+binding, the current PR head and disposition, then rereads the run and the PR,
+including the draft flag and merge identity.
 A mismatch demands reconciliation. The output shows each criterion's current
 state and whether the native sample is incomplete. An issue mention or a
 caller-supplied PR never substitutes for this chain. This is a read decision.
@@ -174,3 +189,14 @@ It intentionally consumes no execution receipt. A second call for that plan
 must return the settled result. A new execution receipt for WAIT would block
 a materially changed plan on the same task. The synthetic grant regression
 covers this requirement. It does not certify any provider's implementation.
+
+
+## Dispatch recovery boundary
+
+The native Bureau dispatch transaction must win first preparation and
+match the frozen handoff. Its committed request is durable before the call
+to Grabowski. An unresolved intent without an executor match can require
+operator investigation. Never infer non-delivery from an empty lookup.
+The checkout dispatch and coordinated pickup paths have different resource
+owners. An isolated successful checkout cannot certify a handoff of the
+coordinated lease, automatic model delivery, or provider billing.

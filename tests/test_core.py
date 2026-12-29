@@ -1,9 +1,11 @@
 from dataclasses import replace
 from threading import Event
 import unittest
+import subprocess
+import sys
 
 from moneypenny.core import (
-    Action, Coordinator, Decision, Fence, Grant, Invocation, InvocationState,
+    Action, ClaimExpectation, Coordinator, Decision, Fence, Grant, Invocation, InvocationState,
     ModelResult, Outcome, Receipt, Route, Snapshot, Wake, operation_id, planning_id,
 )
 from moneypenny.service import serve
@@ -11,7 +13,8 @@ from moneypenny.service import serve
 
 def ready(**changes):
     return replace(Snapshot(
-        "TASK-EXAMPLE", "revision-1", "ready", dependencies_met=True,
+        "TASK-EXAMPLE", "a" * 64, "ready", dependencies_met=True,
+        claim=ClaimExpectation("TASK-EXAMPLE", 1, "b" * 64, "ready", 1, "a" * 64),
         source_complete=True, planner_account="penny-openai", planner_model="planner",
         planner_policy="included-v1", routes=(Route("agent-a", "account-a", True, True, True),)
     ), **changes)
@@ -41,11 +44,19 @@ class Authority:
     def receipt(self, operation_id):
         return self.effects.get(operation_id)
 
-    def apply(self, fence, operation_id, decision):
-        assert self.revalidate(fence)
+    def prepare_dispatch(self, fence, claim, decision):
+        assert self.revalidate(fence) and claim == self.snapshot.claim
+        key = operation_id(self.snapshot)
+        assert key not in self.effects
+        intent = Receipt(key, Outcome.HELD, "BUR-RUN-20260101T123456Z-0123456789:dispatch-1")
+        self.effects[key] = intent
+        return intent
+
+    def apply(self, fence, intent, decision):
+        assert self.revalidate(fence) and self.effects[intent.operation_id] == intent
         self.calls.append("apply")
-        result = Receipt(operation_id, Outcome.UNKNOWN if self.unknown else Outcome.CONFIRMED)
-        self.effects[operation_id] = result
+        result = replace(intent, outcome=Outcome.UNKNOWN if self.unknown else Outcome.CONFIRMED)
+        self.effects[intent.operation_id] = result
         return result
 
     def release(self, fence):
@@ -112,17 +123,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.decision.action, Action.VERIFY)
         self.assertEqual(a.calls, [])
 
+    def active(self, authority, owner="dot"):
+        return Coordinator(authority, owner, advisory_only=False, budget=Budget(),
+                           model=Model(Decision(Action.DISPATCH, "eligible", "agent-a")))
+
     def test_lost_wake_duplicate_recovery(self):
-        a = Authority(ready(merged=True))
-        c = Coordinator(a, "penny", advisory_only=False)
+        a = Authority(ready())
+        c = self.active(a, "penny")
         self.assertEqual(c.handle(self.event).receipt.outcome, Outcome.CONFIRMED)
         self.assertEqual(c.handle(Wake("replayed", self.event.task_id)).receipt.outcome, Outcome.CONFIRMED)
         self.assertEqual(a.calls.count("apply"), 1)
 
     def test_uncertain_delivery_does_not_redispatch_or_release(self):
-        a = Authority(ready(merged=True))
+        a = Authority(ready())
         a.unknown = True
-        c = Coordinator(a, "dot", advisory_only=False)
+        c = self.active(a)
         self.assertEqual(c.handle(self.event).receipt.outcome, Outcome.UNKNOWN)
         self.assertIsNotNone(a.active)
         self.assertEqual(Coordinator(a, "penny", advisory_only=False).handle(self.event).decision.action, Action.WAIT)
@@ -145,7 +160,7 @@ class Tests(unittest.TestCase):
 
     def test_native_fence_excludes_second_coordinator(self):
         a = Authority(ready())
-        a.acquire("TASK-EXAMPLE", "revision-1", "dot")
+        a.acquire("TASK-EXAMPLE", "a" * 64, "dot")
         b, m = Budget(), Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
         r = Coordinator(a, "penny", budget=b, model=m, advisory_only=False).handle(self.event)
         self.assertEqual(r.decision.action, Action.WAIT)
@@ -162,7 +177,7 @@ class Tests(unittest.TestCase):
         a, b = Authority(ready()), Budget()
         class ChangingModel(Model):
             def decide(self, snapshot, grant):
-                a.snapshot = replace(snapshot, revision="revision-2")
+                a.snapshot = replace(snapshot, revision="d" * 64)
                 return super().decide(snapshot, grant)
         m = ChangingModel(Decision(Action.DISPATCH, "eligible", "agent-a"))
         self.assertEqual(Coordinator(a, "penny", budget=b, model=m, advisory_only=False).handle(self.event).decision.action, Action.WAIT)
@@ -369,8 +384,8 @@ class Tests(unittest.TestCase):
                 raise AssertionError("not ours")
             def acquire(self, task_id, revision, owner):
                 return self.response
-        a = Missing(ready(merged=True))
-        for a.response in (None, Fence("TASK-EXAMPLE", "revision-1", "dot", "t", "g", 1)):
+        a = Missing(ready())
+        for a.response in (None, Fence("TASK-EXAMPLE", "a" * 64, "dot", "t", "g", 1)):
             self.assertEqual(Coordinator(a, "dot", advisory_only=False).handle(
                 self.event).decision.action, Action.WAIT)
         self.assertFalse(a.effects)
@@ -379,9 +394,9 @@ class Tests(unittest.TestCase):
         class Lost(Authority):
             def release(self, fence):
                 raise TimeoutError
-        a = Lost(ready(merged=True))
+        a = Lost(ready())
         with self.assertLogs(level="WARNING"):
-            result = Coordinator(a, "dot", advisory_only=False).handle(self.event)
+            result = self.active(a).handle(self.event)
         self.assertEqual(result.receipt.outcome, Outcome.CONFIRMED)
         self.assertEqual(a.calls.count("apply"), 1)
 
@@ -392,3 +407,119 @@ class Tests(unittest.TestCase):
         self.assertEqual(c.handle(self.event).decision.action, Action.WAIT)
         self.assertEqual(b.settlements, [Outcome.UNKNOWN])
         self.assertNotIn("apply", a.calls)
+
+    def test_observations_do_not_claim_dispatch_or_invoke(self):
+        for flag, action in (("merged", Action.VERIFY), ("active_writer", Action.RECONCILE),
+                             ("uncertain_delivery", Action.RECONCILE), ("pr_open", Action.REVIEW),
+                             ("approval_required", Action.REPORT_BLOCKER)):
+            a = Authority(ready(**{flag: True}))
+            c = self.active(a)
+            initial = a.snapshot
+            self.assertEqual(c.handle(self.event).decision.action, action)
+            self.assertEqual((a.calls, c.model.calls, a.effects), ([], 0, {}))
+            a.snapshot = ready()
+            self.assertNotEqual(planning_id(a.snapshot), planning_id(initial))
+            self.assertEqual(operation_id(a.snapshot), operation_id(initial))
+            self.assertIs(c.handle(self.event).receipt.outcome, Outcome.CONFIRMED)
+            a.snapshot = initial
+            self.assertEqual(c.handle(self.event).decision.action, action)
+            self.assertEqual(a.calls.count("apply"), 1)
+
+    def test_attempt_fingerprint_stable_across_observations(self):
+        s = ready()
+        n = replace(s, revision="c" * 64, claim=replace(s.claim, observation_sha256="c" * 64))
+        free = replace(s, routes=(replace(s.routes[0], available_slots=2),))
+        for changed in (n, free):
+            self.assertEqual(operation_id(s), operation_id(changed))
+            self.assertNotEqual(planning_id(s), planning_id(changed))
+        self.assertNotEqual(operation_id(s), operation_id(replace(s, claim=replace(s.claim, attempt=2))))
+        self.assertIs(self.active(Authority(ready(claim=None))).handle(self.event).decision.action, Action.WAIT)
+
+    def test_durable_prepare_required_before_apply(self):
+        class Missing(Authority):
+            def prepare_dispatch(self, *args):
+                return Receipt(operation_id(self.snapshot), Outcome.HELD, "BUR-RUN-20260101T123456Z-0123456789:dispatch-1")
+        a = Missing(ready())
+        self.assertIs(self.active(a).handle(self.event).decision.action, Action.RECONCILE)
+        self.assertNotIn("apply", a.calls)
+
+    def test_lost_response_and_lease_takeover_never_replay(self):
+        class Lost(Authority):
+            def apply(self, fence, intent, decision):
+                self.calls.append("apply")
+                raise subprocess.TimeoutExpired("dispatch", 1)
+        a = Lost(ready())
+        r = self.active(a).handle(self.event)
+        self.assertEqual((r.decision.action, r.receipt.outcome), (Action.RECONCILE, Outcome.UNKNOWN))
+        for owner in ("penny", "dot"):
+            a.active = None
+            a.snapshot = replace(a.snapshot, planner_policy=owner)
+            next_owner = self.active(a, owner)
+            self.assertIs(next_owner.handle(self.event).decision.action, Action.RECONCILE)
+            self.assertEqual(next_owner.model.calls, 0)
+        self.assertEqual(a.calls.count("apply"), 1)
+
+    def test_lost_response_after_native_commit(self):
+        class Lost(Authority):
+            def apply(self, *args):
+                super().apply(*args)
+                raise subprocess.CalledProcessError(1, ["dispatch"])
+        a = Lost(ready())
+        self.assertIs(self.active(a).handle(self.event).receipt.outcome, Outcome.CONFIRMED)
+        self.assertIs(self.active(a, "penny").handle(self.event).receipt.outcome, Outcome.CONFIRMED)
+        self.assertEqual(a.calls.count("apply"), 1)
+
+    def test_subprocess_release_loss_preserves_commit_but_bugs_surface(self):
+        for code, timeout in (("import time; time.sleep(2)", 0.1), ("raise SystemExit(4)", 5)):
+            class Lost(Authority):
+                def release(self, fence):
+                    subprocess.run([sys.executable, "-c", code], check=True, timeout=timeout)
+            a = Lost(ready())
+            with self.assertLogs(level="WARNING"):
+                r = self.active(a).handle(self.event)
+            self.assertIs(r.receipt.outcome, Outcome.CONFIRMED)
+            a.active = None
+            a.release = Authority.release.__get__(a)
+            self.assertEqual(self.active(a, "penny").handle(self.event).receipt, r.receipt)
+            self.assertEqual(a.calls.count("apply"), 1)
+
+        class Bug(Authority):
+            def release(self, fence):
+                raise TypeError("bug")
+        a = Bug(ready())
+        with self.assertRaises(TypeError):
+            self.active(a).handle(self.event)
+        self.assertIs(a.receipt(operation_id(a.snapshot)).outcome, Outcome.CONFIRMED)
+
+    def test_string_held_and_unbound_confirmation_never_authorize(self):
+        class Wire(Authority):
+            def receipt(self, key):
+                r = super().receipt(key)
+                return replace(r, outcome="held") if r else None
+        a = Wire(ready())
+        self.assertIs(self.active(a).handle(self.event).decision.action, Action.RECONCILE)
+        self.assertNotIn("apply", a.calls)
+        a = Authority(ready())
+        key = operation_id(a.snapshot)
+        a.effects[key] = Receipt(key, Outcome.CONFIRMED)
+        self.assertIsNone(self.active(a).handle(self.event).receipt)
+        self.assertNotIn("apply", a.calls)
+
+    def test_malformed_reply_only_reads_back_the_original_request(self):
+        import json
+        class BadReply(Authority):
+            def apply(self, *args):
+                super().apply(*args)
+                return json.loads(self.raw)
+        for raw in ("null", "truncated"):
+            a = BadReply(ready())
+            a.raw = raw
+            self.assertIs(self.active(a).handle(self.event).receipt.outcome, Outcome.CONFIRMED)
+            self.assertEqual(a.calls.count("apply"), 1)
+
+    def test_extended_attempt_cannot_invoke_model(self):
+        for field in ("attempt", "task_spec_revision"):
+            a = Authority(ready(claim=replace(ready().claim, **{field: 2**63})))
+            c = self.active(a)
+            self.assertIs(c.handle(self.event).decision.action, Action.WAIT)
+            self.assertEqual(c.model.calls, 0)

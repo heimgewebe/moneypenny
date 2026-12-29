@@ -64,7 +64,7 @@ class TestPortfolio(unittest.TestCase):
         self.assertEqual(second["task_id"], T)
         self.assertEqual(second["deferred"][0]["task_id"], "T-0")
         self.assertEqual(second["decision"]["action"], Action.VERIFY)
-        self.assertEqual(p.pull_calls, 1)
+        self.assertEqual(p.pull_calls, 2)
         from unittest.mock import patch
         with patch.object(p, "bound_pr", side_effect=SourceMismatch()) as bound:
             with self.assertRaises(SourceMismatch):
@@ -229,3 +229,23 @@ class TestPortfolio(unittest.TestCase):
         with self.assertLogs(level="WARNING"):
             serve(Coordinator(Reads(), "advisory"), Source(), stop, report)
         self.assertEqual(received, ["scan", "event"])
+
+    def test_pull_changed_during_second_run_read(self):
+        for drift in (dict(url="https://github.com/x/y/pull/12"), dict(number=13),
+                      dict(state="OPEN"), dict(isDraft=True), dict(headRefOid="c" * 40),
+                      dict(mergeCommit={"oid": "c" * 40})):
+            class Race(NativeReads):
+                def pull(self, *args):
+                    current = super().pull(*args)
+                    return current if self.pull_calls == 1 else dict(current, **drift)
+            p = Race()
+            report = p.scan()
+            self.assertEqual(p.pull_calls, 2)
+            self.assertIs(report["decision"]["action"], Action.RECONCILE)
+            self.assertNotIn("pr", report)
+
+    def test_invalid_merge_never_verifies(self):
+        p = NativeReads()
+        p.pr.update(mergeCommit={"oid": "not-a-commit"})
+        with self.assertRaises(ValueError):
+            p.scan()

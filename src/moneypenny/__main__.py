@@ -12,10 +12,11 @@ import math
 import subprocess
 import sys
 
-from .portfolio import Portfolio, Pins
+from .portfolio import Portfolio
 
 from .frontier import read_frontier
-from .bureau import BureauReadClient, BureauEventSource, ReadOnlyAuthority
+from .bureau import Pins, BureauReadClient, BureauEventSource, ReadOnlyAuthority
+from .coordination_evidence import prepare_claim_expectation
 from .core import Coordinator
 from .service import observe_one, serve
 
@@ -61,10 +62,12 @@ def main() -> int:
         if not (math.isfinite(args.poll_seconds) and math.isfinite(args.reconcile_seconds)
                 and args.poll_seconds >= 1 and args.reconcile_seconds >= 5):
             parser.error("require finite polling >= 1s and reconciliation >= 5s")
+        if not all((args.bureau_sha256, args.bureau_commit, args.state, args.package_sha256)):
+            parser.error("watch requires --bureau-sha256, --bureau-commit, --package-sha256 and --state")
+        pins = Pins(args.bureau_sha256, args.bureau_commit, args.package_sha256, args.state)
         if args.portfolio:
-            if not all((args.gh, args.bureau_sha256, args.bureau_commit, args.state, args.package_sha256)):
-                parser.error("--portfolio requires --gh, --bureau-sha256, --bureau-commit, --package-sha256 and --state")
-            pins = Pins(args.bureau_sha256, args.bureau_commit, args.package_sha256, args.state)
+            if not args.gh:
+                parser.error("--portfolio requires --gh")
             portfolio = Portfolio(args.bureau, args.gh, pins)
             previous, delay = None, args.reconcile_seconds
             while not stop.is_set():
@@ -97,10 +100,9 @@ def main() -> int:
                 previous = record
                 stop.wait(delay)
             return 0
-        if args.capacity or any(v is not None for v in (args.gh, args.bureau_sha256, args.bureau_commit,
-                                        args.package_sha256, args.state)):
-            parser.error("release pins and GitHub lookup require --portfolio")
-        client = BureauReadClient(args.bureau)
+        if args.capacity or args.gh:
+            parser.error("capacity and GitHub lookup require --portfolio")
+        client = BureauReadClient(args.bureau, pins)
         source = BureauEventSource(client, tuple(args.resource), stop, poll_seconds=args.poll_seconds)
         authority = ReadOnlyAuthority(client)
         coordinator = Coordinator(authority, "penny-read-only", advisory_only=True)
@@ -109,8 +111,11 @@ def main() -> int:
             observation = authority.last_observation
             if observation is None or observation.task_id != wake.task_id:
                 raise RuntimeError("observation/report binding mismatch")
+            # A stale frontier can only supply a candidate for native CAS.
+            claim = prepare_claim_expectation(observation, source.known[wake.task_id])
             print(json.dumps({
-                "schema_version": 1, "advisory_only": True, "dispatch_authorized": False,
+                "schema_version": 1, "advisory_only": True,
+                "expected_claim": claim.expected_claim() if claim else None, "dispatch_authorized": False,
                 "task_id": wake.task_id, "event_id": wake.event_id,
                 "canonical_observation": asdict(observation),
                 "source_complete_for_effects": False,

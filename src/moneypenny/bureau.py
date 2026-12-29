@@ -19,8 +19,8 @@ from threading import Event
 from time import monotonic
 from typing import Callable, Iterable
 
-from .core import Decision, Fence, Receipt, Snapshot, Wake
-from .frontier import AdvisoryTask, read_frontier
+from .core import ClaimExpectation, Decision, Fence, Receipt, Snapshot, Wake
+from .frontier import AdvisoryTask, parse_frontier, validate_resource
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+")
@@ -246,15 +246,95 @@ def parse_events(raw: str, cursor: Cursor, returncode: int) -> Page:
     return Page("ok", None, high, through, after, anchor, verified, more, tuple(result))
 
 
+@dataclass(frozen=True)
+class Pins:
+    launcher: str
+    commit: str
+    package: str
+    state: Path
+
+    def verify(self, identity: dict) -> None:
+        m = _object(identity.get("manifest"))
+        module = _object(identity.get("module"))
+        state = _object(identity.get("state"))
+        if (identity.get("kind") != "bureau_runtime_identity"
+                or m.get("valid") is not True or module.get("source_kind") != "immutable-release"
+                or not re.fullmatch(r"[a-f0-9]{40}", self.commit) or m.get("source_commit") != self.commit
+                or m.get("package_tree_sha256") != _digest(self.package)
+                or m.get("observed_package_tree_sha256") != self.package
+                or state.get("integrity") != "ok" or state.get("available") is not True
+                or type(state.get("schema_version")) is not int
+                or state.get("schema_version") not in (6, 7)
+                or not self.state.is_absolute() or state.get("path") != str(self.state)):
+            raise ValueError("unexpected Bureau release or StateStore")
+
+
+class SourceMismatch(ValueError):
+    """Stop the complete scan if the native source is no longer trusted."""
+
+
 class BureauReadClient:
-    def __init__(self, executable: Path, *, timeout: float = 30):
-        if not executable.is_absolute() or not executable.is_file():
-            raise ValueError("explicit existing absolute Bureau launcher required")
-        self.executable, self.timeout = executable, timeout
+    def __init__(self, executable: Path, pins: Pins, *, timeout: float = 30):
+        if not executable.is_absolute() or not executable.is_file() or not pins.state.is_absolute():
+            raise ValueError("absolute launcher and state required")
+        self.executable, self.timeout, self.pins = executable, timeout, pins
+        self._identity: dict | None = None
+
+    def _checked(self, *args: str) -> tuple[subprocess.CompletedProcess, dict]:
+        if sha256(self.executable.read_bytes()).hexdigest() != _digest(self.pins.launcher):
+            raise SourceMismatch("unexpected Bureau executable")
+        proc = subprocess.run([str(self.executable), "--json-envelope", "--state-db",
+                               str(self.pins.state), *args],
+                              capture_output=True, text=True, timeout=self.timeout)
+        if len(proc.stdout.encode()) > 2_000_000:
+            raise ValueError("oversized reply")
+        envelope = _object(json.loads(proc.stdout))
+        if type(envelope.get("schema_version")) is not int or envelope["schema_version"] != 1:
+            raise ValueError("unknown envelope")
+        return proc, envelope
+
+    def full(self, *args: str) -> dict:
+        proc, envelope = self._checked(*args)
+        try:
+            identity = _object(envelope.get("runtime_identity"))
+            self.pins.verify(identity)
+        except ValueError as exc:
+            self._identity = None
+            raise SourceMismatch("runtime identity changed") from exc
+        proc.check_returncode()
+        if "result" not in envelope:
+            raise ValueError("missing result")
+        self._identity = identity
+        return envelope
+
+    def _manifest(self) -> None:
+        # #2560 intentionally omits the registry scan and integrity check in
+        # its fast reads. Verify the pinned deployment across both boundaries.
+        if self._identity is None:
+            self.full("runtime-identity")
+        manifest = self._identity["manifest"]
+        path = Path(manifest.get("path") or "")
+        if (not path.is_absolute() or path.is_symlink() or not path.is_file()
+                or sha256(path.read_bytes()).hexdigest() != _digest(manifest.get("sha256"))):
+            self._identity = None
+            raise SourceMismatch("deployment changed during observation")
 
     def _invoke(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([str(self.executable), "--json-envelope", *args],
-                              capture_output=True, text=True, timeout=self.timeout)
+        self._manifest()
+        proc, envelope = self._checked(*args)
+        self._manifest()
+        small = _object(envelope.get("runtime_identity"))
+        source = _object(_object(envelope.get("result")).get("source"))
+        version = self._identity["module"].get("package_version")
+        schema = self._identity["state"]["schema_version"]
+        if (not isinstance(version, str) or not version
+                or _object(small.get("module")).get("package_version") != version
+                or source.get("package_version") != version
+                or _object(small.get("state")).get("schema_version") != schema
+                or source.get("state_schema_version") != schema):
+            self._identity = None
+            raise SourceMismatch("coordination source changed")
+        return proc
 
     def snapshot(self, task_id: str) -> Observation:
         p = self._invoke("coordination-snapshot", _task_id(task_id))
@@ -270,7 +350,8 @@ class BureauReadClient:
         return parse_events(p.stdout, cursor, p.returncode)
 
     def frontier(self, resource: str) -> tuple[AdvisoryTask, ...]:
-        return read_frontier(self.executable, resource, timeout=self.timeout)
+        validate_resource(resource)
+        return parse_frontier(json.dumps(self.full("frontier", "--resource", resource)))
 
 
 class ReadOnlyAuthority:
@@ -292,7 +373,10 @@ class ReadOnlyAuthority:
     def receipt(self, operation_id: str) -> Receipt | None:
         return None
 
-    def apply(self, fence: Fence, operation_id: str, decision: Decision) -> Receipt:
+    def prepare_dispatch(self, fence: Fence, claim: ClaimExpectation, decision: Decision) -> Receipt:
+        raise RuntimeError("native write authority is not configured")
+
+    def apply(self, fence: Fence, intent: Receipt, decision: Decision) -> Receipt:
         raise RuntimeError("native write authority is not configured")
 
     def release(self, fence: Fence) -> None:
@@ -309,7 +393,7 @@ class BureauEventSource:
         self.poll_seconds, self.clock = poll_seconds, clock
         self.idle_seconds = poll_seconds
         self.cursor: Cursor | None = None
-        self.known: set[str] = set()
+        self.known: dict[str, AdvisoryTask] = {}
         self.pending: deque[Wake] = deque()
         self.pages = 0
 
@@ -323,9 +407,14 @@ class BureauEventSource:
             cursor = Cursor(boundary.after, boundary.anchor)
         else:
             cursor = None
-        tasks = dict.fromkeys(_task_id(t.task_id) for resource in self.resources
-                              for t in self.client.frontier(resource))
-        self.cursor, self.known = cursor, set(tasks)
+        tasks = {}
+        for resource in self.resources:
+            for task in self.client.frontier(resource):
+                key = _task_id(task.task_id)
+                if key in tasks and tasks[key] != task:
+                    raise ValueError("conflicting frontier observations")
+                tasks[key] = task
+        self.cursor, self.known = cursor, tasks
         self.idle_seconds = self.poll_seconds
         self.pending.clear()
         generation = f"{high}:{cursor.anchor if cursor else 'unavailable'}"

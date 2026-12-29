@@ -106,3 +106,63 @@ class Tests(unittest.TestCase):
         s.advance()
         self.assertEqual(s.cursor, Cursor(8, B))
         self.assertEqual(s.pending.popleft().event_id, "bureau:8")
+
+    def test_active_delivery_is_observable_without_effect_authority(self):
+        from dataclasses import replace
+        from moneypenny.core import Action, classify
+        s = replace(parse_snapshot(snapshot(), T, 0), active_run_id="run",
+                    external_state="dispatching").snapshot()
+        self.assertFalse(s.source_complete)
+        self.assertIs(classify(s).action, Action.RECONCILE)
+
+    def test_pinned_resource_reads_bind_launcher_manifest_schema_and_state(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from moneypenny.bureau import BureauReadClient, Pins, SourceMismatch
+        with tempfile.TemporaryDirectory() as folder:
+            launcher, manifest = Path(folder) / "bureau", Path(folder) / "manifest"
+            launcher.write_bytes(b"launcher")
+            manifest.write_bytes(b"deployed")
+            pins = Pins(sha256(launcher.read_bytes()).hexdigest(), "c" * 40, B, Path("/state"))
+            full = dict(kind="bureau_runtime_identity",
+                        module=dict(source_kind="immutable-release", package_version="0.2.1"),
+                        state=dict(available=True, path="/state", integrity="ok", schema_version=7),
+                        manifest=dict(valid=True, source_commit=pins.commit, package_tree_sha256=B,
+                                      path=str(manifest), sha256=sha256(manifest.read_bytes()).hexdigest(),
+                                      observed_package_tree_sha256=B))
+            small = dict(module=dict(package_version="0.2.1"), state=dict(schema_version=7))
+            calls = []
+            def run(args, **kwargs):
+                self.assertEqual(args[:4], [str(launcher), "--json-envelope", "--state-db", "/state"])
+                cmd = args[4]
+                calls.append(cmd)
+                if cmd in ("runtime-identity", "frontier"):
+                    reply = dict(schema_version=1, result=[], runtime_identity=full)
+                else:
+                    reply = json.loads(snapshot() if cmd == "coordination-snapshot" else page())
+                    reply["runtime_identity"] = small
+                return subprocess.CompletedProcess(args, 0, json.dumps(reply))
+            client = BureauReadClient(launcher, pins)
+            with patch("subprocess.run", side_effect=run):
+                client.events(Cursor(7, A, None, 2))
+                self.assertEqual(client.frontier("repo.test"), ())
+                self.assertEqual(client.snapshot(T).task_id, T)
+                self.assertEqual(calls, ["runtime-identity", "coordination-events", "frontier",
+                                         "coordination-snapshot"])
+                small["state"]["schema_version"] = 6
+                with self.assertRaises(SourceMismatch):
+                    client.snapshot(T)
+                small["state"]["schema_version"] = 7
+                manifest.write_bytes(b"drift")
+                with self.assertRaises(SourceMismatch):
+                    client.snapshot(T)
+                full["state"]["path"] = "/wrong"
+                with self.assertRaises(SourceMismatch):
+                    client.frontier("repo.test")
+                launcher.write_bytes(b"another")
+                before = len(calls)
+                with self.assertRaises(SourceMismatch):
+                    client.events(Cursor())
+                self.assertEqual(before, len(calls))

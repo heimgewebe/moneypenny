@@ -2,9 +2,8 @@ from dataclasses import replace
 import unittest
 
 from moneypenny.bureau import Observation
-from moneypenny.coordination_evidence import (ExistingPullRequest, advise_existing_work,
-                                               prepare_claim_expectation, parse_native_catalog)
-from moneypenny.core import Action, Snapshot, operation_id
+from moneypenny.coordination_evidence import prepare_claim_expectation, parse_native_catalog
+from moneypenny.core import Snapshot, operation_id
 from moneypenny.frontier import AdvisoryTask
 
 T = "PENNY-T001"
@@ -22,7 +21,12 @@ class Tests(unittest.TestCase):
             "expected_task_revision": 1, "expected_task_spec_sha256": S,
             "expected_task_state": "ready", "attempt": 2,
         })
-        self.assertEqual(c.decision_id, operation_id(Snapshot(T, D, "ready")))
+        import hashlib
+        import json
+        encoded = json.dumps([T, c.expected_claim()], ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":")).encode()
+        self.assertEqual(hashlib.sha256(encoded).hexdigest(),
+                         operation_id(Snapshot(T, D, "ready", claim=c)))
 
     def test_no_claim_preparation_when_source_is_partial_or_active(self):
         for obs in (replace(self.obs, status="task_spec_missing"),
@@ -54,13 +58,3 @@ class Tests(unittest.TestCase):
         catalog["models"][0]["routes"].append(route)
         with self.assertRaises(ValueError):
             parse_native_catalog(catalog)
-
-    def test_explicit_merged_binding_routes_to_verification_not_redispatch(self):
-        pr = ExistingPullRequest(T, 1, S, "example/magic", 418, "MERGED",
-                                 "a" * 40, "b" * 40, "explicit issue link", 100)
-        self.assertEqual(advise_existing_work(self.obs, pr, now=101).action, Action.VERIFY)
-        self.assertEqual(advise_existing_work(self.obs, replace(pr, task_spec_revision=2),
-                                              now=101).action, Action.WAIT)
-        self.assertEqual(advise_existing_work(self.obs, pr, now=1000).action, Action.WAIT)
-        self.assertEqual(advise_existing_work(replace(self.obs, active_run_id="RUN"), pr,
-                                              now=101).action, Action.RECONCILE)

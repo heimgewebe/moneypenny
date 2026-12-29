@@ -5,14 +5,13 @@ is an execution grant. Missing evidence can only result in a hold.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from hashlib import sha256
+from dataclasses import asdict
 import json
 from pathlib import Path
 import re
 import subprocess
 
-from .bureau import _digest, _integer, _object, _task_id
+from .bureau import BureauReadClient, Pins, SourceMismatch, _digest, _integer, _object, _task_id
 from .core import Action, Decision
 from .coordination_evidence import existing_action
 
@@ -22,28 +21,6 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _RANK = ("verify", "continue", "check_handoff", "check_existing", "check_new", "decide", "wait")
 
 
-@dataclass(frozen=True)
-class Pins:
-    launcher: str
-    commit: str
-    package: str
-    state: Path
-
-    def verify(self, identity: dict) -> None:
-        m = _object(identity.get("manifest"))
-        module = _object(identity.get("module"))
-        state = _object(identity.get("state"))
-        if (identity.get("kind") != "bureau_runtime_identity"
-                or m.get("valid") is not True or module.get("source_kind") != "immutable-release"
-                or not _SHA.fullmatch(self.commit) or m.get("source_commit") != self.commit
-                or m.get("package_tree_sha256") != _digest(self.package)
-                or m.get("observed_package_tree_sha256") != self.package
-                or state.get("integrity") != "ok" or state.get("available") is not True
-                or state.get("schema_version") not in (6, 7)
-                or not self.state.is_absolute() or state.get("path") != str(self.state)):
-            raise ValueError("unexpected Bureau release or StateStore")
-
-
 def _json(argv: list[str]) -> dict:
     p = subprocess.run(argv, capture_output=True, timeout=20, check=True)
     if len(p.stdout) > 2_000_000:
@@ -51,27 +28,15 @@ def _json(argv: list[str]) -> dict:
     return _object(json.loads(p.stdout))
 
 
-class SourceMismatch(ValueError):
-    """Stop the complete scan if the native source is no longer trusted."""
-
-
 class Portfolio:
     def __init__(self, executable: Path, gh: Path, pins: Pins):
         if not all(p.is_absolute() and p.is_file() for p in (executable, gh)):
             raise ValueError("absolute Bureau and gh launchers required")
-        self.executable, self.gh, self.pins = executable, gh, pins
+        self.gh, self.pins = gh, pins
+        self.client = BureauReadClient(executable, pins, timeout=20)
 
     def read(self, *args: str) -> dict:
-        if sha256(self.executable.read_bytes()).hexdigest() != _digest(self.pins.launcher):
-            raise SourceMismatch("unexpected Bureau executable")
-        envelope = _json([str(self.executable), "--json-envelope", *args])
-        if envelope.get("schema_version") != 1:
-            raise ValueError("unknown envelope")
-        try:
-            self.pins.verify(_object(envelope.get("runtime_identity")))
-        except ValueError as exc:
-            raise SourceMismatch("runtime identity changed") from exc
-        return _object(envelope.get("result"))
+        return _object(self.client.full(*args)["result"])
 
     def pull(self, repo: str, number: int) -> dict:
         return _json([str(self.gh), "pr", "view", str(number), "--repo", repo,
@@ -181,6 +146,14 @@ class Portfolio:
                 "run_id", "task_id", "state", "external_id", "external_system",
                 "task_sha256", "plan_sha256", "attempt", "acceptance_progress")):
             return Decision(Action.RECONCILE, "run changed during observation")
+        # Run and GitHub are separate authorities. Close the second-read
+        # window as far as a read-only observation allows. No effect permit.
+        fresh = self.pull(repo, int(number))
+        if (type(pr.get("number")) is not int or type(fresh.get("number")) is not int
+                or type(pr.get("isDraft")) is not bool or type(fresh.get("isDraft")) is not bool
+                or any(pr.get(k) != fresh.get(k) for k in (
+                    "url", "number", "headRefOid", "state", "isDraft", "mergeCommit"))):
+            return Decision(Action.RECONCILE, "PR changed during run readback")
         report["pr"] = {"url": pr["url"], "head": head, "state": pr.get("state")}
         criteria = _object(_object(run.get("acceptance_progress")).get("criteria"))
         report["criteria"] = {k: _object(_object(v).get("current")).get("state")

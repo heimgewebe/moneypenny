@@ -7,37 +7,10 @@ a lease, infer cost exclusion, or submit the operation.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
-from hashlib import sha256
 
 from .bureau import Observation
-from .core import Action, Decision
+from .core import Action, ClaimExpectation, Decision
 from .frontier import AdvisoryTask
-
-
-@dataclass(frozen=True)
-class ClaimExpectation:
-    task_id: str
-    task_spec_revision: int
-    task_spec_sha256: str
-    task_state: str
-    attempt: int
-    observation_sha256: str
-
-    @property
-    def decision_id(self) -> str:
-        value = json.dumps([self.task_id, self.observation_sha256],
-                           ensure_ascii=True, separators=(",", ":"))
-        return sha256(value.encode()).hexdigest()
-
-    def expected_claim(self) -> dict:
-        """The four native CAS fields. Send task_id separately. Never downgrade."""
-        return {
-            "expected_task_revision": self.task_spec_revision,
-            "expected_task_spec_sha256": self.task_spec_sha256,
-            "expected_task_state": self.task_state,
-            "attempt": self.attempt,
-        }
 
 
 def prepare_claim_expectation(observation: Observation, frontier: AdvisoryTask) -> ClaimExpectation | None:
@@ -140,42 +113,6 @@ def parse_native_catalog(document: dict) -> tuple[RouteObservation, ...]:
                                                 and route.get("contrast_only") is False
                                                 and route.get("review_only") is False)))
     return tuple(result)
-
-@dataclass(frozen=True)
-class ExistingPullRequest:
-    """Bound read-only observation; the linkage must be checked by the reader."""
-    task_id: str
-    task_spec_revision: int
-    task_spec_sha256: str
-    repository: str
-    number: int
-    state: str
-    head_sha: str
-    merge_sha: str | None
-    linkage_ref: str
-    observed_at: int
-
-
-def advise_existing_work(observation: Observation, pr: ExistingPullRequest, *,
-                         now: int, max_age: int = 300) -> Decision:
-    """Do not redispatch an explicitly bound existing PR, even without effect authority."""
-    def commit(value):
-        return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value)
-
-    if (observation.status != "ok" or pr.task_id != observation.task_id
-            or pr.task_spec_revision != observation.spec_revision
-            or pr.task_spec_sha256 != observation.spec_sha256
-            or not isinstance(pr.repository, str) or pr.repository.count("/") != 1
-            or type(pr.number) is not int or pr.number < 1
-            or not commit(pr.head_sha) or not pr.linkage_ref
-            or type(pr.observed_at) is not int or type(now) is not int
-            or not 0 <= now - pr.observed_at <= max_age):
-        return Decision(Action.WAIT, "existing work binding or freshness unproven")
-    if observation.active_run_id is not None:
-        return Decision(Action.RECONCILE, "existing native work is active")
-    if pr.merge_sha is not None and not commit(pr.merge_sha):
-        return Decision(Action.WAIT, "invalid merge identity")
-    return existing_action(pr.state, pr.merge_sha)
 
 
 def existing_action(state: str, merge_sha: str | None) -> Decision:
