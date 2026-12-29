@@ -32,6 +32,7 @@ def main() -> int:
     mode = watch.add_mutually_exclusive_group(required=True)
     mode.add_argument("--resource", action="append")
     mode.add_argument("--portfolio", action="store_true", help="rank native work and reconcile the leading bound PR")
+    watch.add_argument("--verify-run", help="inspect one existing verification in a complete one-shot portfolio")
     watch.add_argument("--gh", type=Path)
     watch.add_argument("--gh-sha256")
     watch.add_argument("--grabowski-python", type=Path,
@@ -76,6 +77,8 @@ def main() -> int:
             parser.error("provide both release pins or --follow-manifest")
         pins = Pins(args.bureau_sha256, args.bureau_commit or "", args.package_sha256 or "",
                     args.state, args.follow_manifest)
+        if args.verify_run is not None and not (args.portfolio and args.once):
+            parser.error("--verify-run requires --portfolio --once")
         if args.portfolio:
             if not args.gh:
                 parser.error("--portfolio requires --gh")
@@ -102,7 +105,7 @@ def main() -> int:
                         except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
                             capacity_error = diagnostic(exc)
                             catalog = {}  # No scope checks. Existing work can still be verified.
-                    record = portfolio.scan(catalog=catalog)
+                    record = portfolio.scan(catalog=catalog, verify_run=args.verify_run)
                     if capacity_error:
                         record["capacity"]["reason"] = capacity_error
                 except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:

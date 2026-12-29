@@ -89,6 +89,7 @@ class Observation:
     active_run_id: str | None
     external_state: str | None
     next_claim_attempt: int | None
+    successor_event_id: int | None = None
 
     def snapshot(self) -> Snapshot:
         # This native read does not prove live PR/CI, dependencies, leases,
@@ -139,9 +140,12 @@ def parse_snapshot(raw: str, task_id: str, returncode: int) -> Observation:
         raise ValueError("active run missing identity")
     if not all(v is None or isinstance(v, str) for v in (declared, status_state, external)):
         raise ValueError("invalid native state")
+    successor = run.get("latest_verification_successor_event_id") if run else None
+    if successor is not None:
+        _integer(successor, minimum=1)
     attempt = _integer(row.get("next_claim_attempt"), minimum=1)
     return Observation(task_id, result["status"], digest, revision, spec_sha,
-                       declared, status_state, active, external, attempt)
+                       declared, status_state, active, external, attempt, successor)
 
 
 @dataclass(frozen=True)
@@ -167,6 +171,7 @@ class BureauEvent:
     event_id: int
     event_type: str | None
     task_id: str | None
+    run_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -242,7 +247,10 @@ def parse_events(raw: str, cursor: Cursor, returncode: int) -> Page:
         event_type = row.get("event_type")
         if event_type is not None and not isinstance(event_type, str):
             raise ValueError("invalid event type")
-        result.append(BureauEvent(eid, event_type, task))
+        run_id = row.get("run_id")
+        if run_id is not None and not isinstance(run_id, str):
+            raise ValueError("invalid event run")
+        result.append(BureauEvent(eid, event_type, task, run_id))
     return Page("ok", None, high, through, after, anchor, verified, more, tuple(result))
 
 
