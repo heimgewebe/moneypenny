@@ -20,18 +20,18 @@ oder Ausfallsicherheit bringt.
 ## Architekturentscheidung
 
 ```mermaid
-flowchart LR
-  User[Eigentümer / Dot] --> B[Bureau: Aufträge, Zustände, Abnahmen]
-  B --> E[Native Ereignisse und Zustandsabgleich]
-  E --> P[Penny: dauerhaft erreichbarer Koordinator]
-  P --> B
-  P --> G[Grabowski: Admission, Routing, Zustellung, Ausführung]
-  G --> A[Agenten: Codex, Claude, Grok, weitere]
-  A --> G
-  G --> B
-  C[Chronik: Evidenz und Wissen] --> P
-  P --> C
-  D[Dot als interaktiver Penny] <-->|gleicher Koordinationsvertrag| P
+flowchart TD
+  U[Eigentümer] -->|Auftrag| G[Grabowski]
+  G -->|Antrag mit Erwartungswerten| B[Bureau]
+  B -->|Commit und Run-ID| G
+  B -->|Ereignisse und Lesestand| P[Penny]
+  C[Chronik] -->|Historie| P
+  D[Dot] -->|gleiche Zuständigkeit| P
+  M[API-Dienst] -->|gleiche Zuständigkeit| P
+  P -->|Entscheidung beantragen| G
+  G -->|zugelassener Auftrag| A[Agent]
+  A -->|Ergebnis| G
+  G -->|minimierte Nachweise| C
 ```
 
 Bureau bleibt die einzige fachliche Quelle für Aufträge, Prioritäten,
@@ -67,6 +67,34 @@ erweitert. Die Zuständigkeit ist erneuerbar, auf einen eindeutigen Eigentümer
 gebunden und besitzt einen fencing token bzw. eine überprüfbare Generation.
 Ein verspäteter oder abgelöster Koordinator darf keine neue Wirkung erzeugen.
 Abbruch, Neustart und Übernahme müssen den bestehenden Auftrag erhalten.
+
+## Zuständigkeit und Beweisweg
+
+Bureau schreibt seine Zustandsübergänge selbst. Grabowski prüft und vermittelt
+Anträge und führt freigegebene externe Wirkungen aus. Der Pfeil von Penny zu
+Grabowski transportiert einen Vorschlag. Nur Bureau entscheidet beim Commit
+über TaskSpec-Version und -Digest, wirksamen Vorzustand und Versuch. Bei
+Abweichung wird der Vorschlag verworfen. Ein Session-Hinweis und eine beim
+Claim erzeugte Zustell-ID belegen noch keinen Empfang.
+
+Die Koordination nutzt Grabowskis bestehende Ressourcenverwaltung. Jede
+Übernahme braucht eine neue Owner-ID und einen befristeten Lease. Erneuerung
+und Freigabe prüfen die gesamte zuletzt beobachtete Lease-Generation per CAS.
+Vor Wirkung muss die zuständige native Komponente die Generation im selben
+geschützten Übergang prüfen. Ein früherer erfolgreicher Lesezugriff genügt
+dafür nicht. Bei Antwortverlust liest der Nachfolger zuerst Claim-Intent,
+Run, Zustelljournal und Ergebnis zum ursprünglichen Schlüssel. Ein unklarer
+Ausgang sperrt neue Wirkung auch nach Lease-Ablauf. Ein befristeter Abgleich
+endet bei bleibender Unklarheit mit einem sichtbaren Blocker.
+
+Ein geändertes Routenangebot oder Kostenrecht darf eine abgeschlossene
+Warteentscheidung neu zur Auswahl stellen. Der ursprüngliche Claim bleibt
+dabei identisch. Ein ungeklärter Modellaufruf muss zuerst abgeglichen werden.
+Der Grant für Pennys Entscheidung bindet Modell, Konto, Plan, Reservierung,
+Obergrenze und Verbrauchsbeleg. Für die Ausführung prüft Grabowski gesondert
+die konkrete Route, Kosten, Rollen und Berechtigungen. Für ein unabhängiges
+Review müssen Herstellerfamilie und Unabhängigkeitsgruppe gegenüber dem
+tatsächlichen Autor wechseln.
 
 ## Entscheidungs- und Ausführungsvertrag
 
@@ -135,7 +163,8 @@ Aufladung und kein bezahlter Fallback. Unbekannte Restquote ist ein
 Planungshinweis, aber ungeklärte Kostenfreiheit verhindert kostenrelevante
 Ausführung. Budgetreservierung, harte Abbruchgrenze und Verbrauchsbeleg
 müssen nativ abgesichert sein, bevor die API produktiv aktiviert wird. Bei
-fehlender Freigabe bleiben deterministische Koordination und Dot funktionsfähig.
+fehlender Freigabe bleiben deterministische Lesewege verfügbar. Die Übergabe
+an Dot braucht einen eigenen Nachweis.
 
 ## Umsetzung und vollständige Abnahme
 
