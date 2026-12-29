@@ -1,0 +1,239 @@
+"""Global read-only planning against deployed Bureau and a bound GitHub PR.
+
+Use Bureau's ranking, not a local task database. No action in this module
+is an execution grant. Missing evidence can only result in a hold.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict
+from hashlib import sha256
+
+from .service import diagnostic
+import json
+from pathlib import Path
+import re
+import subprocess
+
+from .bureau import BureauReadClient, Pins, SourceMismatch, _digest, _integer, _object, _task_id
+from .core import Action, Decision
+from .coordination_evidence import existing_action
+
+_RUN = re.compile(r"BUR-RUN-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{10}")
+_PR = re.compile(r"github-pr:([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})@([0-9a-f]{40})")
+_SHA = re.compile(r"[0-9a-f]{40}")
+_RANK = ("verify", "continue", "check_handoff", "check_existing", "check_new", "decide", "wait")
+
+
+def _json(argv: list[str]) -> dict:
+    p = subprocess.run(argv, capture_output=True, timeout=20, check=True)
+    if len(p.stdout) > 2_000_000:
+        raise ValueError("oversized reply")
+    return _object(json.loads(p.stdout))
+
+
+class Portfolio:
+    def __init__(self, executable: Path, gh: Path, pins: Pins, *, gh_sha256: str | None = None):
+        if not all(p.is_absolute() and p.is_file() for p in (executable, gh)):
+            raise ValueError("absolute Bureau and gh launchers required")
+        self.gh, self.pins = gh.resolve(strict=True), pins
+        if gh_sha256 is None and not self.gh.is_relative_to("/nix/store"):
+            raise SourceMismatch("explicit GitHub CLI hash required outside the Nix store")
+        self.gh_sha256 = (_digest(gh_sha256) if gh_sha256 is not None
+                          else sha256(self.gh.read_bytes()).hexdigest())
+        self.client = BureauReadClient(executable, pins, timeout=20)
+
+    def read(self, *args: str) -> dict:
+        return _object(self.client.full(*args)["result"])
+
+    def pull(self, repo: str, number: int) -> dict:
+        if sha256(self.gh.read_bytes()).hexdigest() != self.gh_sha256:
+            raise SourceMismatch("GitHub CLI changed")
+        return _json([str(self.gh), "pr", "view", str(number), "--repo", repo,
+                      "--json", "url,number,state,headRefOid,mergeCommit,isDraft"])
+
+    def scan(self, *, catalog: dict | None = None) -> dict:
+        if self.pins.follow_manifest is not None:
+            self.client.begin_scan()
+            self.pins = self.client.pins
+        data = self.read("what-now", "--brief", "--limit", "100")
+        rows = data.get("items")
+        counts = _object(data.get("sample_counts"))
+        if (data.get("schema_version") != 1 or data.get("projection") != "brief"
+                or data.get("advisory_only") is not True
+                or type(data.get("sample_truncated")) is not bool
+                or not isinstance(rows, list) or len(rows) > 100 or set(counts) - set(_RANK)):
+            raise ValueError("invalid planning sample")
+        seen, ordered = set(), []
+        for row in rows:
+            task = _task_id(_object(row).get("task_id"))
+            action = row.get("action")
+            if task in seen or action not in _RANK:
+                raise ValueError("ambiguous planning item")
+            seen.add(task)
+            ordered.append((action, task, row))
+        for action in _RANK:
+            if _integer(counts.get(action, 0)) < sum(a == action for a, _, _ in ordered):
+                raise ValueError("inconsistent sample counts")
+        # Prefer finishing previous work. Keep native order within each group.
+        ordered.sort(key=lambda t: _RANK.index(t[0]))
+        report = {
+            "schema_version": 1, "advisory_only": True, "dispatch_authorized": False,
+            "source_complete_for_effects": False, "bureau_commit": self.pins.commit,
+            "sample_size": len(rows),
+            "partial_sample": data["sample_truncated"] or sum(counts.values()) > len(rows),
+            "sample_counts": counts,
+        }
+        if catalog is not None:
+            try:
+                # Even a complete leader cannot order new work ahead of
+                # an omitted handoff. Keep pool telemetry, drop scope hints.
+                report["capacity"] = capacity_window([] if report["partial_sample"] else ordered, catalog)
+            except (ValueError, TypeError, KeyError) as exc:
+                report["capacity"] = {"status": "unavailable", "scope_checks": [],
+                                      "reason": diagnostic(exc), "reserved": False}
+        leading = next((a for a in _RANK if counts.get(a, 0)), None)
+        if (data["sample_truncated"] or (leading is not None and
+                counts[leading] > sum(a == leading for a, _, _ in ordered))):
+            report["native_action"] = leading
+            report["decision"] = asdict(Decision(Action.RECONCILE, "incomplete leading cohort"))
+            self.pins.check_manifest()
+            return report
+        if not ordered:
+            decision = Decision(Action.WAIT, "no candidate in Bureau sample")
+        else:
+            action, task, row = ordered[0]
+            report.update(task_id=task, native_action=action)
+            if action == "verify":
+                decision = self._verification(ordered, report)
+            elif action in ("continue", "check_existing", "check_handoff"):
+                decision = Decision(Action.RECONCILE, "recover native run and delivery before pickup")
+            else:
+                decision = Decision(Action.WAIT, "needs live scope, route and pickup admission")
+        self.pins.check_manifest()
+        report["decision"] = asdict(decision)
+        return report
+
+    def _verification(self, ordered: list[tuple], report: dict) -> Decision:
+        # Keep the first blocker visible. Rotate two alternatives per wake.
+        rows = [r for a, _, r in ordered if a == "verify"]
+        alternatives = rows[1:]
+        start = getattr(self, "_offset", 0) % max(1, len(alternatives))
+        candidates = [rows[0], *(alternatives[start:] + alternatives[:start])[:2]]
+        deferred = []
+        first = None
+        for index, row in enumerate(candidates):
+            result = {"task_id": row["task_id"]}
+            try:
+                decision = self.bound_pr(row, result)
+            except SourceMismatch:
+                raise
+            except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                decision = Decision(Action.RECONCILE, diagnostic(exc))
+            if index:
+                self._offset = start + index
+            if index:
+                report.setdefault("alternatives", []).append(dict(result, decision=asdict(decision)))
+            else:
+                first = result, decision
+            if decision.action not in (Action.VERIFY, Action.REVIEW):
+                deferred.append({"task_id": row["task_id"], "reason": decision.reason})
+        assert first is not None
+        report.update(first[0], deferred=deferred)
+        return first[1]
+
+    def bound_pr(self, row: dict, report: dict) -> Decision:
+        run_id = row.get("last_run")
+        if not isinstance(run_id, str) or not _RUN.fullmatch(run_id) or row.get("last_state") != "verifying":
+            raise ValueError("missing verifying run")
+        run = self.read("run", run_id, "--progress")
+        if (run.get("run_id") != run_id or run.get("task_id") != row["task_id"]
+                or run.get("state") != "verifying"):
+            raise ValueError("stale run binding")
+        report["run_id"] = run_id
+        ref = run.get("external_id")
+        match = _PR.fullmatch(ref) if isinstance(ref, str) else None
+        if run.get("external_system") != "github-pr" or not match:
+            return Decision(Action.RECONCILE, "no authoritative PR binding")
+        repo, number, head = match.groups()
+        pr = self.pull(repo, int(number))
+        if (pr.get("url") != f"https://github.com/{repo}/pull/{number}"
+                or pr.get("number") != int(number) or pr.get("headRefOid") != head):
+            return Decision(Action.RECONCILE, "PR changed; require native successor binding")
+        # A concurrent closeout or successor invalidates this decision.
+        latest = self.read("run", run_id, "--progress")
+        if any(run.get(k) != latest.get(k) for k in (
+                "run_id", "task_id", "state", "external_id", "external_system",
+                "task_sha256", "plan_sha256", "attempt", "acceptance_progress")):
+            return Decision(Action.RECONCILE, "run changed during observation")
+        # Run and GitHub are separate authorities. Close the second-read
+        # window as far as a read-only observation allows. No effect permit.
+        fresh = self.pull(repo, int(number))
+        if (type(pr.get("number")) is not int or type(fresh.get("number")) is not int
+                or type(pr.get("isDraft")) is not bool or type(fresh.get("isDraft")) is not bool
+                or any(pr.get(k) != fresh.get(k) for k in (
+                    "url", "number", "headRefOid", "state", "isDraft", "mergeCommit"))):
+            return Decision(Action.RECONCILE, "PR changed during run readback")
+        report["pr"] = {"url": pr["url"], "head": head, "state": pr.get("state")}
+        criteria = _object(_object(run.get("acceptance_progress")).get("criteria"))
+        report["criteria"] = {k: _object(_object(v).get("current")).get("state")
+                              for k, v in criteria.items()}
+        if pr.get("isDraft") is not False or not criteria:
+            return Decision(Action.WAIT, "draft or missing acceptance contract")
+        merge = pr.get("mergeCommit")
+        merge_id = _object(merge).get("oid") if merge is not None else None
+        if merge_id is not None and (not isinstance(merge_id, str) or not _SHA.fullmatch(merge_id)):
+            raise ValueError("invalid merge commit")
+        report["pr"]["merge"] = merge_id
+        return existing_action(pr.get("state"), merge_id)
+
+
+def capacity_window(ordered: list[tuple], catalog: dict) -> dict:
+    """Budget parallel scope checks, never reservations or writer assignments.
+
+    Count logical pools, not models. More than one route can share the last
+    slot. Only the native launch transaction can actually hold that slot.
+    """
+    from .coordination_evidence import parse_native_catalog, _zero_policy
+
+    routes = parse_native_catalog(catalog, available_only=True)
+    pools = _object(catalog.get("quota_pools"))
+    runtime = _object(catalog.get("quota_pool_runtime"))
+    free: dict[str, int] = {}
+    groups = set()
+    for route in routes:
+        if not (route.writer_candidate and route.catalog_current and route.runtime_status == "available"
+                and route.zero_marginal_policy and route.authority_role == "scoped_writer"):
+            continue
+        required = set()
+        for key in route.quota_pools:
+            chain = set()
+            while key is not None:
+                if not isinstance(key, str) or key in chain or key not in pools:
+                    raise ValueError("invalid native parent pool")
+                chain.add(key)
+                info = _object(pools[key])
+                usage = _object(runtime.get(key))
+                limit = _integer(info.get("max_concurrency"), minimum=1)
+                if _integer(usage.get("max_concurrency"), minimum=1) != limit:
+                    raise ValueError("capacity disagreement")
+                active = _integer(usage.get("active_sessions"))
+                free[key] = max(0, limit - active) if _zero_policy(info) else 0
+                key = info.get("parent_pool")
+            required.update(chain)
+        groups.add(tuple(sorted(required)))
+    initial = dict(free)
+    checks = []
+    # Already running work does not need another slot. A check only
+    # prioritizes inspection; scope, prior work and account remain unproven.
+    for action, task, _ in ordered:
+        if action not in ("check_handoff", "check_existing", "check_new"):
+            continue
+        possible = [g for g in groups if all(free[k] > 0 for k in g)]
+        if not possible:
+            break
+        group = min(possible, key=lambda g: (len(g), -min(free[k] for k in g), g))
+        for key in group:
+            free[key] -= 1
+        checks.append(task)
+    return {"catalog_sha256": _digest(catalog["validation"].get("catalog_sha256")),
+            "observed_free": initial, "scope_checks": checks, "reserved": False}

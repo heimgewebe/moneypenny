@@ -6,6 +6,8 @@ Status: bestätigtes Zielbild für einen eigenständig betreibbaren Dienst; noch
 
 **Verbindliche Architektur:** [Zielbild und vollständige Abnahme](docs/architecture.md).
 
+**Executable foundation:** [Implementation and interface gaps](docs/implementation.md).
+
 ## Ziel
 
 Ein Auftrag wird einmal in [Bureau](https://github.com/heimgewebe/bureau) registriert.
