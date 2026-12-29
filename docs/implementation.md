@@ -99,3 +99,16 @@ snapshot still does not establish live PR/CI, route, lease, or effect authority.
 The CLI is advisory-only; its authority adapter refuses every write and does
 not call a model. Production write/fence, native budget, and service installation
 remain separate acceptance requirements.
+
+The next native claim attempt is part of the observed operational digest even
+when the TaskSpec revision has not changed. The provisionally prepared
+claim expectation binds task identity, exact TaskSpec revision/digest, expected
+prior state and attempt. It is not sent to an unsupported pickup API. The
+existing Bureau claim commit already provides CAS on those fields. Updating
+Grabowski's caller-bound expectation remains separate native integration.
+
+Route observations come from Grabowski's existing catalog, not a local model
+catalog. Configured zero-marginal policy and advisory runtime availability never
+imply provider cost exclusion or execution authority. Explicitly bound merged
+PR evidence yields verification advice, not a second implementation or a
+fabricated completed task.

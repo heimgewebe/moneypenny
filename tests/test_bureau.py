@@ -20,7 +20,7 @@ def envelope(kind, **fields):
 
 def snapshot(**changes):
     row = {"task_id": T, "task_spec": {"revision": 1, "spec_sha256": D, "declared_state": "ready"},
-           "task_status": None, "active_run": None}
+           "task_status": None, "active_run": None, "next_claim_attempt": 1}
     canonical = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return envelope("bureau.coordination_snapshot", task_id=T,
         operational_observation_sha256=sha256(canonical.encode()).hexdigest(),

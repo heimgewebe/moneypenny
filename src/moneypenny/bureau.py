@@ -87,6 +87,7 @@ class Observation:
     status_state: str | None
     active_run_id: str | None
     external_state: str | None
+    next_claim_attempt: int | None
 
     def snapshot(self) -> Snapshot:
         # This native read does not prove live PR/CI, dependencies, leases,
@@ -111,7 +112,7 @@ def parse_snapshot(raw: str, task_id: str, returncode: int) -> Observation:
     if result["status"] == "unavailable":
         if row is not None or digest is not None:
             raise ValueError("unavailable observation has data")
-        return Observation(task_id, result["status"], None, None, None, None, None, None, None)
+        return Observation(task_id, result["status"], None, None, None, None, None, None, None, None)
     row = _object(row)
     if row.get("task_id") != task_id or digest is None:
         raise ValueError("snapshot binding invalid")
@@ -137,8 +138,9 @@ def parse_snapshot(raw: str, task_id: str, returncode: int) -> Observation:
         raise ValueError("active run missing identity")
     if not all(v is None or isinstance(v, str) for v in (declared, status_state, external)):
         raise ValueError("invalid native state")
+    attempt = _integer(row.get("next_claim_attempt"), minimum=1)
     return Observation(task_id, result["status"], digest, revision, spec_sha,
-                       declared, status_state, active, external)
+                       declared, status_state, active, external, attempt)
 
 
 @dataclass(frozen=True)
