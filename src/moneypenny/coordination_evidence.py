@@ -80,7 +80,9 @@ def parse_native_catalog(document: dict, *, available_only: bool = False) -> tup
     result = []
     for model in models:
         model = _object(model)
-        provider = _text(model.get("provider_family"))
+        provider = model.get("provider_family")
+        if not available_only:
+            _text(provider)
         routes = model.get("routes")
         if not isinstance(routes, list) or len(routes) > 256:
             raise ValueError("unbounded native catalog routes")
@@ -92,32 +94,43 @@ def parse_native_catalog(document: dict, *, available_only: bool = False) -> tup
             seen.add(rid)
             if len(seen) > 1024:
                 raise ValueError("native route catalog exceeds bound")
-            if type(route.get("enabled")) is not bool:
-                raise ValueError("unknown enablement")
-            if not route["enabled"]:
-                continue
-            status = _text(_object(route.get("runtime_admission")).get("status"))
-            if status not in {"available", "degraded", "unavailable", "not_applicable"}:
-                raise ValueError("unknown route admission state")
-            # Scope checks need no pool evidence from an excluded route.
-            # Keep global identity checks and full inventory validation strict.
-            pool_ids = route.get("quota_pools")
-            if available_only and status in {"unavailable", "not_applicable"} and pool_ids == []:
-                _text(route.get("authority_role"))
-                continue
-            if not isinstance(pool_ids, list) or not pool_ids or len(pool_ids) > 16:
-                raise ValueError("unknown quota-pool binding")
-            ids = tuple(_text(x) for x in pool_ids)
-            if len(set(ids)) != len(ids) or any(x not in pools for x in ids):
-                raise ValueError("invalid quota-pool binding")
-            role = _text(route.get("authority_role"))
-            result.append(RouteObservation(rid, provider, role, status, ids,
-                                            all(_zero_policy(_object(pools[x])) for x in ids),
-                                            current, writer_candidate=(
-                                                route.get("scoped_writer_capable") is True
-                                                and route.get("contrast_only") is False
-                                                and route.get("review_only") is False)))
+            if isinstance(route.get("quota_pools"), list) and len(route["quota_pools"]) > 16:
+                raise ValueError("unbounded native route pools")
+            # Keep global identity and size checks strict even for excluded
+            # routes. Only the advisory projection can omit incomplete data.
+            try:
+                item = _route_observation(route, rid, provider, pools, current)
+            except ValueError:
+                if available_only:
+                    continue
+                raise
+            if item is not None and (not available_only or item.runtime_status == "available"):
+                result.append(item)
     return tuple(result)
+
+
+def _route_observation(route: dict, rid: str, provider: object, pools: dict,
+                       current: bool) -> RouteObservation | None:
+    if type(route.get("enabled")) is not bool:
+        raise ValueError("unknown enablement")
+    if not route["enabled"]:
+        return None
+    status = _text(_object(route.get("runtime_admission")).get("status"))
+    if status not in {"available", "degraded", "unavailable", "not_applicable"}:
+        raise ValueError("unknown route admission state")
+    pool_ids = route.get("quota_pools")
+    if not isinstance(pool_ids, list) or not pool_ids or len(pool_ids) > 16:
+        raise ValueError("unknown quota-pool binding")
+    ids = tuple(_text(x) for x in pool_ids)
+    if len(set(ids)) != len(ids) or any(x not in pools for x in ids):
+        raise ValueError("invalid quota-pool binding")
+    role = _text(route.get("authority_role"))
+    writer = (route.get("scoped_writer_capable") is True
+              and route.get("contrast_only") is False
+              and route.get("review_only") is False)
+    return RouteObservation(rid, _text(provider), role, status, ids,
+                            all(_zero_policy(_object(pools[x])) for x in ids),
+                            current, writer_candidate=writer)
 
 
 def existing_action(state: str, merge_sha: str | None) -> Decision:

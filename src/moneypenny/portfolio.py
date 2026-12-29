@@ -193,47 +193,78 @@ def capacity_window(ordered: list[tuple], catalog: dict) -> dict:
     Count logical pools, not models. More than one route can share the last
     slot. Only the native launch transaction can actually hold that slot.
     """
-    from .coordination_evidence import parse_native_catalog, _zero_policy
+    from .coordination_evidence import parse_native_catalog
 
     routes = parse_native_catalog(catalog, available_only=True)
     pools = _object(catalog.get("quota_pools"))
     runtime = _object(catalog.get("quota_pool_runtime"))
     free: dict[str, int] = {}
     groups = set()
+    invalid = False
     for route in routes:
         if not (route.writer_candidate and route.catalog_current and route.runtime_status == "available"
                 and route.zero_marginal_policy and route.authority_role == "scoped_writer"):
             continue
-        required = set()
-        for key in route.quota_pools:
-            chain = set()
-            while key is not None:
-                if not isinstance(key, str) or key in chain or key not in pools:
-                    raise ValueError("invalid native parent pool")
-                chain.add(key)
-                info = _object(pools[key])
-                usage = _object(runtime.get(key))
-                limit = _integer(info.get("max_concurrency"), minimum=1)
-                if _integer(usage.get("max_concurrency"), minimum=1) != limit:
-                    raise ValueError("capacity disagreement")
-                active = _integer(usage.get("active_sessions"))
-                free[key] = max(0, limit - active) if _zero_policy(info) else 0
-                key = info.get("parent_pool")
-            required.update(chain)
-        groups.add(tuple(sorted(required)))
-    initial = dict(free)
-    checks = []
-    # Already running work does not need another slot. A check only
-    # prioritizes inspection; scope, prior work and account remain unproven.
-    for action, task, _ in ordered:
-        if action not in ("check_handoff", "check_existing", "check_new"):
+        try:
+            available = _route_capacity(route.quota_pools, pools, runtime)
+        except ValueError:
+            # Never keep partial headroom from an invalid chain.
+            invalid = True
             continue
-        possible = [g for g in groups if all(free[k] > 0 for k in g)]
-        if not possible:
-            break
-        group = min(possible, key=lambda g: (len(g), -min(free[k] for k in g), g))
-        for key in group:
-            free[key] -= 1
-        checks.append(task)
+        free.update(available)
+        groups.add(tuple(sorted(available)))
+    if invalid and not groups:
+        raise ValueError("no coherent writer capacity")
+
+    pending = [task for action, task, _ in ordered
+               if action in ("check_handoff", "check_existing", "check_new")]
+    slots = _scope_slots(groups, free, len(pending))
     return {"catalog_sha256": _digest(catalog["validation"].get("catalog_sha256")),
-            "observed_free": initial, "scope_checks": checks, "reserved": False}
+            "observed_free": free, "scope_checks": pending[:slots], "reserved": False}
+
+
+def _route_capacity(keys: tuple[str, ...], pools: dict, runtime: dict) -> dict[str, int]:
+    from .coordination_evidence import _zero_policy
+
+    free = {}
+    for key in keys:
+        chain = set()
+        while key is not None:
+            if not isinstance(key, str) or key in chain or key not in pools:
+                raise ValueError("invalid native parent pool")
+            chain.add(key)
+            info = _object(pools[key])
+            usage = _object(runtime.get(key))
+            limit = _integer(info.get("max_concurrency"), minimum=1)
+            if _integer(usage.get("max_concurrency"), minimum=1) != limit:
+                raise ValueError("capacity disagreement")
+            active = _integer(usage.get("active_sessions"))
+            free[key] = max(0, limit - active) if _zero_policy(info) else 0
+            key = info.get("parent_pool")
+    return free
+
+
+def _scope_slots(groups: set, free: dict[str, int], limit: int) -> int:
+    """Compare two feasible packings. Neither grants a reservation."""
+    from collections import Counter
+
+    def count(pressure):
+        remaining = free.copy()
+        for i in range(limit):
+            possible = [g for g in groups if all(remaining[k] > 0 for k in g)]
+            if not possible:
+                return i
+            group = min(possible, key=lambda g: (
+                pressure.get(g, 0), len(g), -min(remaining[k] for k in g), g))
+            for key in group:
+                remaining[key] -= 1
+        return limit
+
+    shortest = count({})
+    if shortest == limit or len(groups) < 3:
+        return shortest
+    # Prefer routes that leave contested pools free. Keep the original
+    # result if this heuristic would reduce the number of checks.
+    uses = Counter(k for g in groups if all(free[x] for x in g) for k in g)
+    penalty = {g: sum(max(uses[k] - free[k], 0) for k in g) for g in groups}
+    return max(shortest, count(penalty))
