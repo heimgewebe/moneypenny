@@ -15,10 +15,9 @@ priorisieren, geeignete Modelle und Agenten auswählen, Arbeit zustellen,
 und Blockaden auflösen. Der Mensch greift nur ein, wenn eine Entscheidung,
 Freigabe oder fehlende Befugnis seine Beteiligung tatsächlich erfordert.
 
-Moneypenny ist eine konkrete Koordinationsrolle mit optional eigenständig
-betreibbarer Implementierung. Dieses Repository beherbergt die öffentliche
-Spezifikation und später nur die erforderliche Koordinationslogik. Es führt
-keine zweite fachliche Control Plane ein.
+Ziel ist ein dauerhaft erreichbarer Dienst. Dot und der API-Dienst können
+dieselbe Rolle übernehmen. Eine Übergabe muss den bestehenden Bureau-Auftrag
+und den ursprünglichen Grabowski-Ausführungsnachweis wiederfinden.
 
 ## Architektur und Zuständigkeiten
 
@@ -34,10 +33,27 @@ Der vorhandene [ACP-Arbeitsstrang](https://github.com/heimgewebe/bureau/issues/3
 ist die Grundlage für den gemeinsamen Auftrags- und Übergabevertrag.
 Er wird wiederverwendet und nur bei einer nachgewiesenen Funktionslücke erweitert.
 Keine zweite Queue, kein zweiter Nachrichtenbroker, keine zweite
-Statusdatenbank, kein konkurrierender operativer Writer. Die historische
-[Regie-Architektur](https://github.com/heimgewebe/regie) bleibt Referenz;
-Moneypenny steht für eine tatsächlich ausführbare Koordinationsfunktion,
-nicht für eine neue abstrakte Plattform.
+Statusdatenbank, kein konkurrierender operativer Writer.
+
+## Nachfolge und Betriebsstand
+
+Penny übernimmt die modellübergreifende Koordination von
+[Regie](https://github.com/heimgewebe/regie) vollständig. Regie bleibt
+historische Referenz und wird nicht parallel betrieben oder wiederbelebt.
+Die bestehenden technischen Funktionen für Projektauflösung, Bindung,
+Zustellung und Empfang verbleiben bei ihren nativen Komponenten.
+
+Penny priorisiert, entscheidet und beantragt Änderungen. Bureau prüft und
+committet Aufgaben- und Claim-Übergänge. Grabowski führt zugelassene
+Operationen als einziger operativer Writer aus. Chronik bewahrt historische
+Evidenz. Eine zusätzliche Penny-Sperre, Queue oder Quittungsdatenbank ist
+dafür nicht vorgesehen.
+
+**In Entwicklung.** Die Registrierung und die lesende Koordination sind
+belegt. Ein isolierter Ausführungsnachweis ist keine produktive Zustellung.
+Der Produktivstatus erfordert den laufenden Dienst, nachgewiesene
+Kostenbegrenzung, einmalige automatische Zustellung, Wiederaufnahme,
+unabhängiges Review und die tatsächliche Abnahme des Ergebnisses in Bureau.
 
 ## Eine Rolle, mehrere Laufzeiten
 
