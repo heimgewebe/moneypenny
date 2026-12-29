@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from hashlib import sha256
 import json
+from time import time
 from typing import Protocol
 
 
@@ -72,6 +73,10 @@ class Snapshot:
     dependencies_met: bool = False
     source_complete: bool = False
     routes: tuple[Route, ...] = ()
+    # Separate provider entitlement for inference, never the executor account.
+    planner_account: str = ""
+    planner_model: str = ""
+    planner_policy: str = ""
 
 
 @dataclass(frozen=True)
@@ -80,6 +85,12 @@ class Fence:
     revision: str
     owner: str
     token: str
+    generation: str
+    expires_at_unix: int
+
+    def current(self) -> bool:
+        return bool(self.token and self.generation and type(self.expires_at_unix) is int
+                    and self.expires_at_unix > time())
 
 
 @dataclass(frozen=True)
@@ -106,12 +117,23 @@ class Grant:
     grant_only: bool
     paid_fallback_disabled: bool
     token_ceiling: int
+    operation_id: str
+    planning_id: str
+    model: str
+    policy: str
+
+    def bound(self, snapshot: Snapshot) -> bool:
+        return bool(isinstance(self.reservation_id, str) and self.reservation_id
+                    and self.account_binding == snapshot.planner_account
+                    and self.model == snapshot.planner_model
+                    and self.policy == snapshot.planner_policy
+                    and self.operation_id == operation_id(snapshot)
+                    and self.planning_id == planning_id(snapshot)
+                    and self.task_id == snapshot.task_id and self.revision == snapshot.revision)
 
     def authorizes(self, snapshot: Snapshot) -> bool:
         return bool(
-            self.reservation_id and self.account_binding
-            and self.task_id == snapshot.task_id
-            and self.revision == snapshot.revision
+            self.bound(snapshot) and self.account_binding and self.model and self.policy
             and self.grant_only is True
             and self.paid_fallback_disabled is True
             and type(self.token_ceiling) is int and self.token_ceiling > 0
@@ -133,10 +155,17 @@ class ModelResult:
     decision: Decision
     usage_receipt: str
     used_tokens: int
+    reservation_id: str
+    planning_id: str
+    account_binding: str
+    model: str
 
     def verified_for(self, grant: Grant) -> bool:
         return bool(
             isinstance(self.decision, Decision)
+            and self.reservation_id == grant.reservation_id
+            and self.planning_id == grant.planning_id
+            and self.account_binding == grant.account_binding and self.model == grant.model
             and isinstance(self.usage_receipt, str) and self.usage_receipt
             and type(self.used_tokens) is int
             and 0 <= self.used_tokens <= grant.token_ceiling
@@ -152,16 +181,18 @@ class InvocationState(str, Enum):
 @dataclass(frozen=True)
 class Invocation:
     state: InvocationState
+    planning_id: str
+    reservation_id: str
     result: ModelResult | None = None
 
 
 class Budget(Protocol):
     """Native grant owner; no process-local invocation or result cache."""
-    # The same operation ID must resolve to the same reservation across
-    # coordinator takeover. The native gateway must prevent a second call
-    # even if a process crashes before settlement or its fence expires.
+    # Resolve a reservation by planning_id across takeover. Atomically block
+    # every plan for an effect with unresolved billing or invocation intent.
+    # The gateway must verify the provider's usage record before settlement.
     def reserve(self, snapshot: Snapshot) -> Grant | None: ...
-    def begin_invocation(self, grant: Grant, operation_id: str) -> Invocation: ...
+    def begin_invocation(self, grant: Grant, planning_id: str) -> Invocation: ...
     # NEW is returned exactly once, after atomically recording invocation
     # intent. SETTLED returns the durable, verified result of that intent.
     # An ambiguous or in-flight intent returns UNCERTAIN, never NEW.
@@ -189,6 +220,14 @@ def operation_id(snapshot: Snapshot) -> str:
     return sha256(canonical.encode()).hexdigest()
 
 
+def planning_id(snapshot: Snapshot) -> str:
+    """Only material opportunities invalidate a settled WAIT. Never use wall time."""
+    choices = sorted((r.route_id, r.account_binding) for r in snapshot.routes if r.admissible)
+    material = [operation_id(snapshot), snapshot.planner_account, snapshot.planner_model,
+                snapshot.planner_policy, choices]
+    return sha256(json.dumps(material, separators=(",", ":")).encode()).hexdigest()
+
+
 def classify(snapshot: Snapshot) -> Decision | None:
     """Structure-known cases need no inference. None means judgment is useful."""
     if snapshot.source_complete is not True or not snapshot.revision:
@@ -211,6 +250,8 @@ def classify(snapshot: Snapshot) -> Decision | None:
         return Decision(Action.RECONCILE, "review already active")
     if snapshot.state != "ready":
         return Decision(Action.WAIT, "task not ready")
+    if len(set(r.route_id for r in snapshot.routes)) != len(snapshot.routes):
+        return Decision(Action.WAIT, "ambiguous execution route")
     if not any(route.admissible for route in snapshot.routes):
         return Decision(Action.WAIT, "no verified available cost-safe route")
     return None
@@ -266,7 +307,7 @@ class Coordinator:
             return Result(fixed)
         fence = self.authority.acquire(snapshot.task_id, snapshot.revision, self.owner)
         if (
-            fence is None or not fence.token or fence.owner != self.owner
+            not isinstance(fence, Fence) or not fence.current() or fence.owner != self.owner
             or fence.task_id != snapshot.task_id or fence.revision != snapshot.revision
         ):
             return Result(Decision(Action.WAIT, "coordination fence unavailable"))
@@ -274,7 +315,7 @@ class Coordinator:
         try:
             current = self.authority.read(wake.task_id)
             if (
-                current != snapshot or not self.authority.revalidate(fence)
+                current != snapshot or not fence.current() or self.authority.revalidate(fence) is not True
             ):
                 return Result(Decision(Action.WAIT, "source/fence changed; re-read on next wake"))
             key = operation_id(current)
@@ -284,7 +325,7 @@ class Coordinator:
                 retain_fence = True
                 return Result(Decision(Action.RECONCILE, "prior receipt unavailable"))
             if prior is not None:
-                if prior.operation_id != key:
+                if not isinstance(prior, Receipt) or prior.operation_id != key or not isinstance(prior.outcome, Outcome):
                     retain_fence = True
                     return Result(Decision(Action.RECONCILE, "receipt identity mismatch"))
                 retain_fence = prior.outcome not in (Outcome.CONFIRMED, Outcome.NOT_STARTED)
@@ -294,6 +335,10 @@ class Coordinator:
             if decision is None:
                 if self.budget is None or self.model is None:
                     return Result(Decision(Action.WAIT, "model adapter unavailable"))
+                if not all(isinstance(v, str) and v for v in
+                           (current.planner_account, current.planner_model, current.planner_policy)):
+                    return Result(Decision(Action.WAIT, "missing planner entitlement"))
+                plan = planning_id(current)
                 retain_fence = True
                 try:
                     grant = self.budget.reserve(current)
@@ -302,6 +347,8 @@ class Coordinator:
                 if grant is None:
                     retain_fence = False
                     return Result(Decision(Action.WAIT, "no native grant-only reservation"))
+                if not isinstance(grant, Grant) or not grant.bound(current):
+                    return Result(Decision(Action.RECONCILE, "foreign reservation, do not settle"))
                 if not grant.authorizes(current):
                     try:
                         retain_fence = self.budget.settle(
@@ -311,10 +358,13 @@ class Coordinator:
                         pass
                     return Result(Decision(Action.WAIT, "grant not bound or cost not excluded"))
                 try:
-                    invocation = self.budget.begin_invocation(grant, key)
+                    if not fence.current() or self.authority.revalidate(fence) is not True:
+                        return Result(Decision(Action.RECONCILE, "reservation requires recovery"))
+                    invocation = self.budget.begin_invocation(grant, plan)
                 except Exception:
                     return Result(Decision(Action.WAIT, "model invocation admission uncertain"))
-                if not isinstance(invocation, Invocation):
+                if (not isinstance(invocation, Invocation) or invocation.planning_id != plan
+                        or invocation.reservation_id != grant.reservation_id):
                     return Result(Decision(Action.WAIT, "invalid model invocation admission"))
                 if invocation.state is InvocationState.SETTLED:
                     model_result = invocation.result
@@ -322,6 +372,8 @@ class Coordinator:
                         return Result(Decision(Action.WAIT, "settled model result missing or invalid"))
                 elif invocation.state is InvocationState.NEW and invocation.result is None:
                     try:
+                        if not fence.current() or self.authority.revalidate(fence) is not True:
+                            return Result(Decision(Action.RECONCILE, "invocation intent requires recovery"))
                         model_result = self.model.decide(current, grant)
                     except Exception:
                         try:
@@ -354,7 +406,7 @@ class Coordinator:
 
             # Re-read again after possible model latency, and ask authority to
             # validate the exact fence atomically inside apply as well.
-            if self.authority.read(wake.task_id) != current or not self.authority.revalidate(fence):
+            if self.authority.read(wake.task_id) != current or not fence.current() or self.authority.revalidate(fence) is not True:
                 return Result(Decision(Action.WAIT, "source/fence changed before effect"))
             # The authority must record intent, validate its CAS/fence and own
             # the effect atomically/idempotently. A transport exception is not
@@ -363,12 +415,19 @@ class Coordinator:
                 receipt = self.authority.apply(fence, key, decision)
             except Exception:
                 receipt = Receipt(key, Outcome.UNKNOWN)
-            if not isinstance(receipt, Receipt) or receipt.operation_id != key:
+            if (not isinstance(receipt, Receipt) or receipt.operation_id != key
+                    or not isinstance(receipt.outcome, Outcome)):
                 receipt = Receipt(key, Outcome.UNKNOWN)
             retain_fence = receipt.outcome not in (Outcome.CONFIRMED, Outcome.NOT_STARTED)
             return Result(decision, receipt)
         finally:
             # Unknown or acknowledged-in-flight work is recovered by the
             # authoritative owner, not blanket release/redispatch.
-            if not retain_fence:
-                self.authority.release(fence)
+            if not retain_fence and fence.current():
+                # Release must CAS the generation. Failure cannot erase an
+                # already observed receipt or authorize a second invocation.
+                try:
+                    self.authority.release(fence)
+                except (TimeoutError, OSError):
+                    import logging
+                    logging.warning("lease release uncertain; verify native generation before takeover")

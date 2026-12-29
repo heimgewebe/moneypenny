@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -302,7 +303,7 @@ class BureauEventSource:
     """Adapt committed Bureau pages to process-local wake hints and re-scan."""
     def __init__(self, client: BureauReadClient, resources: tuple[str, ...], stop: Event,
                  *, poll_seconds: float = 5, clock: Callable[[], float] = monotonic):
-        if not resources or poll_seconds <= 0:
+        if not resources or not math.isfinite(poll_seconds) or poll_seconds < 1:
             raise ValueError("resources and positive poll interval required")
         self.client, self.resources, self.stop = client, resources, stop
         self.poll_seconds, self.clock = poll_seconds, clock
@@ -321,12 +322,13 @@ class BureauEventSource:
             cursor = Cursor(boundary.after, boundary.anchor)
         else:
             cursor = None
-        tasks = {t.task_id for resource in self.resources for t in self.client.frontier(resource)}
-        self.cursor, self.known = cursor, tasks
+        tasks = dict.fromkeys(_task_id(t.task_id) for resource in self.resources
+                              for t in self.client.frontier(resource))
+        self.cursor, self.known = cursor, set(tasks)
         self.idle_seconds = self.poll_seconds
         self.pending.clear()
         generation = f"{high}:{cursor.anchor if cursor else 'unavailable'}"
-        return tuple(Wake(f"reconcile:{generation}", t) for t in sorted(tasks))
+        return tuple(Wake(f"reconcile:{generation}", t) for t in tasks)
 
     def advance(self) -> None:
         if self.cursor is None:
@@ -338,19 +340,21 @@ class BureauEventSource:
             self.pending.extend(self.reconcile())
             return
         self.cursor = page.successor(self.cursor)
-        self.idle_seconds = (self.poll_seconds if page.events else
+        relevant = {e.task_id: e.event_id for e in page.events if e.task_id in self.known}
+        self.idle_seconds = (self.poll_seconds if relevant else
                              min(max(30.0, self.poll_seconds), self.idle_seconds * 2))
-        # A TaskSpec event from an unknown task may enter one of our scopes.
-        # Unknown associations force a conservative scan, never a dispatch.
-        if any(e.task_id is None or (e.event_type == "task-spec-revision-set"
-                                   and e.task_id not in self.known) for e in page.events):
+        # A changed TaskSpec can move a known task out of scope.
+        if any(e.event_type == "task-spec-revision-set" and e.task_id in self.known
+               for e in page.events):
             self.pending.extend(self.reconcile())
             return
-        self.pending.extend(Wake(f"bureau:{e.event_id}", e.task_id) for e in page.events
-                            if e.task_id in self.known)
+        # Foreign/unattributed events are covered by the periodic frontier
+        # scan. At most one wake per known task on this bounded page.
+        self.pending.extend(Wake(f"bureau:{eid}", task) for task, eid in relevant.items())
 
     def next(self, timeout: float) -> Wake | None:
         deadline = self.clock() + max(0, timeout)
+        pages = 0
         while not self.stop.is_set():
             if self.pending:
                 return self.pending.popleft()
@@ -359,7 +363,12 @@ class BureauEventSource:
             if self.cursor is None:
                 self.stop.wait(max(0, deadline - self.clock()))
                 return None
+            if pages >= 4:
+                self.stop.wait(min(self.poll_seconds, max(0, deadline - self.clock())))
+                pages = 0
+                continue
             self.advance()
+            pages += 1
             if self.pending:
                 continue
             if self.cursor is not None and self.cursor.through is not None:

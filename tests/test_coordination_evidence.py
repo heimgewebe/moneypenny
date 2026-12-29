@@ -20,7 +20,7 @@ class Tests(unittest.TestCase):
         c = prepare_claim_expectation(self.obs, self.frontier)
         self.assertEqual(c.expected_claim(), {
             "expected_task_revision": 1, "expected_task_spec_sha256": S,
-            "expected_task_state": "ready", "attempt": 2, "observation_sha256": D,
+            "expected_task_state": "ready", "attempt": 2,
         })
         self.assertEqual(c.decision_id, operation_id(Snapshot(T, D, "ready")))
 

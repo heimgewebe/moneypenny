@@ -5,6 +5,9 @@ No in-memory queue is treated as durable and no local task state is persisted.
 """
 from __future__ import annotations
 
+import logging
+import math
+import subprocess
 from threading import Event
 from time import monotonic
 from typing import Callable, Iterable, Protocol
@@ -26,26 +29,33 @@ def serve(
     reconciliation_seconds: float = 60,
     clock: Callable[[], float] = monotonic,
 ) -> None:
-    if reconciliation_seconds <= 0:
+    if not math.isfinite(reconciliation_seconds) or reconciliation_seconds <= 0:
         raise ValueError("positive reconciliation interval required")
     # Reconcile after restart, then periodically even if the wake stream never
     # goes idle. A wake is a hint, not proof that all prior wakes arrived.
     next_scan = clock()
     while not stop.is_set():
-        now = clock()
-        if now >= next_scan:
-            for recovered in source.reconcile():
-                if stop.is_set():
-                    return
-                report(recovered, coordinator.handle(recovered))
-            next_scan = clock() + reconciliation_seconds
-        timeout = max(0.0, next_scan - clock())
-        wake = source.next(timeout)
-        if stop.is_set():
-            return
-        if wake is not None:
-            report(wake, coordinator.handle(wake))
-        else:
-            remaining = max(0.0, next_scan - clock())
-            if remaining:
-                stop.wait(remaining)
+        try:
+            now = clock()
+            if now >= next_scan:
+                for recovered in source.reconcile():
+                    if stop.is_set():
+                        return
+                    report(recovered, coordinator.handle(recovered))
+                next_scan = clock() + reconciliation_seconds
+            timeout = max(0.0, next_scan - clock())
+            wake = source.next(timeout)
+            if stop.is_set():
+                return
+            if wake is not None:
+                report(wake, coordinator.handle(wake))
+            else:
+                remaining = max(0.0, next_scan - clock())
+                if remaining:
+                    stop.wait(remaining)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            if not coordinator.advisory_only:
+                raise
+            logging.warning("read failed (%s), scheduling full rescan", type(exc).__name__)
+            stop.wait(min(60, max(5, reconciliation_seconds)))
+            next_scan = clock()

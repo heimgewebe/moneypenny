@@ -31,13 +31,12 @@ class ClaimExpectation:
         return sha256(value.encode()).hexdigest()
 
     def expected_claim(self) -> dict:
-        """A proposed expectation, not a supported effect invocation."""
+        """The four native CAS fields. Send task_id separately. Never downgrade."""
         return {
             "expected_task_revision": self.task_spec_revision,
             "expected_task_spec_sha256": self.task_spec_sha256,
             "expected_task_state": self.task_state,
             "attempt": self.attempt,
-            "observation_sha256": self.observation_sha256,
         }
 
 
@@ -170,8 +169,15 @@ def advise_existing_work(observation: Observation, pr: ExistingPullRequest, *,
         return Decision(Action.WAIT, "existing work binding or freshness unproven")
     if observation.active_run_id is not None:
         return Decision(Action.RECONCILE, "existing native work is active")
-    if pr.state == "MERGED" and commit(pr.merge_sha):
+    if pr.merge_sha is not None and not commit(pr.merge_sha):
+        return Decision(Action.WAIT, "invalid merge identity")
+    return existing_action(pr.state, pr.merge_sha)
+
+
+def existing_action(state: str, merge_sha: str | None) -> Decision:
+    """Disposition only. Callers must establish their own evidence boundary."""
+    if state == "MERGED" and merge_sha:
         return Decision(Action.VERIFY, "existing merged PR; actual acceptance still requires evidence")
-    if pr.state == "OPEN":
+    if state == "OPEN" and merge_sha is None:
         return Decision(Action.REVIEW, "existing open PR; review rather than redispatch")
     return Decision(Action.WAIT, "existing PR disposition requires reconciliation")

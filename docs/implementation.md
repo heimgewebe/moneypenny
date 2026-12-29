@@ -47,7 +47,7 @@ the protocol alone does not establish those guarantees. Unknown delivery
 retains authority for recovery rather than releasing and retrying it. A single
 recorded decision slot per canonical task-state revision is checked before any
 model invocation (not just before applying effects). The native grant owner must
-atomically admit an invocation once per operation ID, return a previously settled
+atomically admit an invocation once per planning ID, return a previously settled
 result for restart/takeover, and refuse a second invocation when its outcome is
 uncertain. This also covers a model returning WAIT (no execution receipt exists)
 and a crash between budget settlement and effect submission. Model results require
@@ -109,11 +109,46 @@ The next native claim attempt is part of the observed operational digest even
 when the TaskSpec revision has not changed. The provisionally prepared
 claim expectation binds task identity, exact TaskSpec revision/digest, expected
 prior state and attempt. It is not sent to an unsupported pickup API. The
-existing Bureau claim commit already provides CAS on those fields. Updating
-Grabowski's caller-bound expectation remains separate native integration.
+existing Bureau claim commit already provides CAS on those fields. An optional caller-bound expectation
+still needs deployed Grabowski support. A client must never silently omit it.
 
 Route observations come from Grabowski's existing catalog, not a local model
 catalog. Configured zero-marginal policy and advisory runtime availability never
 imply provider cost exclusion or execution authority. Explicitly bound merged
 PR evidence yields verification advice, not a second implementation or a
 fabricated completed task.
+
+
+## Global planning with deployed native contracts
+
+Use the installed immutable Bureau release, an operator-selected GitHub CLI,
+and pins from the trusted deployment manifest and configured state path.
+Keep the pins outside the public repository. Example with shell variables
+
+```sh
+python3 -m moneypenny watch --portfolio --once --bureau "$BUREAU" --gh "$GH" \
+  --bureau-sha256 "$LAUNCHER_SHA" --bureau-commit "$RELEASE" \
+  --package-sha256 "$PACKAGE_SHA" --state "$STATE"
+```
+
+This path reads what-now --brief and retains native order within priority
+groups. It checks the leading verification run, its exact external GitHub
+binding, the current PR head and disposition, then reads the same run again.
+A mismatch demands reconciliation. The output shows each criterion's current
+state and whether the native sample is incomplete. An issue mention or a
+caller-supplied PR never substitutes for this chain. This is a read decision.
+Repeated observations may select the same unfinished run. There is no claim,
+fair scheduling of concurrent assignments, model inference or acceptance write.
+The scoped event reader remains a separate read mode for Bureau's candidate
+API. Unknown events advance the raw cursor, while regular scans recover
+membership changes. A full scan has a bounded retry delay after read failure.
+
+The test authority now supplies an expiring generation. The native authority
+must check it at submission, own renewal/recovery and enforce a distinct
+execution account. The planner binds an invocation to its own account, model,
+policy, planning ID and reservation. A settled WAIT is reusable across route
+reordering and repeated wakes. Changed admissible routes permit fresh judgment.
+The effect key is stable across those choices. Before admitting any new plan
+the budget owner must block unresolved invocations for that effect. Neither
+a locally well-formed usage string nor a valid client hash proves settlement.
+The gateway and end-to-end handover remain outstanding.

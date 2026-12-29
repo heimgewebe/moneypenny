@@ -8,6 +8,11 @@ import json
 from pathlib import Path
 from threading import Event
 import signal
+import math
+import subprocess
+import sys
+
+from .portfolio import Portfolio, Pins
 
 from .frontier import read_frontier
 from .bureau import BureauReadClient, BureauEventSource, ReadOnlyAuthority
@@ -23,7 +28,14 @@ def main() -> int:
     inspect.add_argument("--resource", required=True)
     watch = commands.add_parser("watch", help="read native Bureau events and reconcile scoped tasks; no effects")
     watch.add_argument("--bureau", type=Path, required=True)
-    watch.add_argument("--resource", action="append", required=True)
+    mode = watch.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--resource", action="append")
+    mode.add_argument("--portfolio", action="store_true", help="rank native work and reconcile the leading bound PR")
+    watch.add_argument("--gh", type=Path)
+    watch.add_argument("--bureau-sha256")
+    watch.add_argument("--bureau-commit")
+    watch.add_argument("--package-sha256")
+    watch.add_argument("--state", type=Path)
     watch.add_argument("--once", action="store_true", help="one reconciliation, then exit")
     watch.add_argument("--poll-seconds", type=float, default=5)
     watch.add_argument("--reconcile-seconds", type=float, default=60)
@@ -45,6 +57,29 @@ def main() -> int:
         stop = Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stop.set())
+        if not (math.isfinite(args.poll_seconds) and math.isfinite(args.reconcile_seconds)
+                and args.poll_seconds >= 1 and args.reconcile_seconds >= 5):
+            parser.error("require finite polling >= 1s and reconciliation >= 5s")
+        if args.portfolio:
+            if not all((args.gh, args.bureau_sha256, args.bureau_commit, args.state, args.package_sha256)):
+                parser.error("--portfolio requires --gh, --bureau-sha256, --bureau-commit, --package-sha256 and --state")
+            pins = Pins(args.bureau_sha256, args.bureau_commit, args.package_sha256, args.state)
+            portfolio = Portfolio(args.bureau, args.gh, pins)
+            previous, delay = None, args.reconcile_seconds
+            while not stop.is_set():
+                try:
+                    record = portfolio.scan()
+                except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                    record = {"advisory_only": True, "dispatch_authorized": False,
+                              "error": type(exc).__name__, "decision": {"action": "wait"}}
+                print(json.dumps(record), flush=True)
+                if args.once:
+                    return 2 if "error" in record else 0
+                delay = (min(max(300, args.reconcile_seconds), delay * 2)
+                         if previous == record else args.reconcile_seconds)
+                previous = record
+                stop.wait(delay)
+            return 0
         client = BureauReadClient(args.bureau)
         source = BureauEventSource(client, tuple(args.resource), stop, poll_seconds=args.poll_seconds)
         authority = ReadOnlyAuthority(client)
@@ -63,8 +98,12 @@ def main() -> int:
             }), flush=True)
 
         if args.once:
-            for wake in source.reconcile():
-                report(wake, coordinator.handle(wake))
+            try:
+                for wake in source.reconcile():
+                    report(wake, coordinator.handle(wake))
+            except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                print(json.dumps({"dispatch_authorized": False, "error": type(exc).__name__}), file=sys.stderr)
+                return 2
             return 0
         serve(coordinator, source, stop, report, reconciliation_seconds=args.reconcile_seconds)
         return 0
