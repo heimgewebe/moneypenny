@@ -114,3 +114,61 @@ class TestPortfolio(unittest.TestCase):
         with self.assertLogs(level="WARNING"):
             serve(Coordinator(None, "advisory"), Broken(), stop, lambda *_: self.fail())
         self.assertGreaterEqual(stop.delay, 5)
+
+    def test_page_budget_survives_next_calls(self):
+        class Stop(Event):
+            def wait(self, seconds):
+                self.delay = seconds
+                self.set()
+        class Client:
+            def events(self, cursor):
+                n = cursor.after + 1
+                return Page("ok", None, n, n, n, "a" * 64, True, False,
+                            (BureauEvent(n, "run-created", T),))
+        stop = Stop()
+        source = BureauEventSource(Client(), ("repo.example",), stop)
+        source.known, source.cursor = {T}, Cursor()
+        for _ in range(4):
+            self.assertEqual(source.next(60).task_id, T)
+        self.assertIsNone(source.next(60))
+        self.assertGreaterEqual(stop.delay, 1)
+        self.assertEqual(source.cursor.after, 4)
+
+    def test_resource_mode_never_ignores_pins(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from moneypenny.__main__ import main
+        with patch("sys.argv", ["moneypenny", "watch", "--bureau", "/does/not/exist",
+                               "--resource", "repo.example", "--bureau-sha256", "a" * 64]), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            main()
+        self.assertEqual(exc.exception.code, 2)
+
+    def test_one_slot_for_two_tasks_and_two_models(self):
+        from moneypenny.portfolio import capacity_window
+        pool = dict(max_concurrency=1, cost_mode="subscription_included",
+                    marginal_cost_usd=0, automatic_overage=False,
+                    payg_fallback_allowed=False, credits_allowed=False)
+        usage = dict(max_concurrency=1, active_sessions=0)
+        route = dict(enabled=True, quota_pools=["shared"], authority_role="scoped_writer",
+                     runtime_admission={"status": "available"})
+        catalog = dict(schema_version=2, validation=dict(valid=True, catalog_sha256="b" * 64),
+                       catalog_fresh=True, state_available=True, state_status="current",
+                       quota_pools={"shared": pool}, quota_pool_runtime={"shared": usage},
+                       models=[dict(provider_family="test", routes=[
+                           dict(route, route="one"), dict(route, route="two")])])
+        ordered = [("check_existing", "B-OLD", {}), ("check_new", "A-NEW", {})]
+        r = capacity_window(ordered, catalog)
+        self.assertEqual(r["scope_checks"], ["B-OLD"])
+        self.assertFalse(r["reserved"])
+        usage["active_sessions"] = 1
+        self.assertEqual(capacity_window(ordered, catalog)["scope_checks"], [])
+        usage["active_sessions"] = 0
+        pool["parent_pool"] = "parent"
+        catalog["quota_pools"]["parent"] = {k: v for k, v in pool.items() if k != "parent_pool"}
+        catalog["quota_pool_runtime"]["parent"] = dict(usage, active_sessions=1)
+        self.assertEqual(capacity_window(ordered, catalog)["scope_checks"], [])
+        catalog["quota_pools"]["parent"]["parent_pool"] = "shared"
+        with self.assertRaises(ValueError):
+            capacity_window(ordered, catalog)

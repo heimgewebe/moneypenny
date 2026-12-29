@@ -152,3 +152,15 @@ The effect key is stable across those choices. Before admitting any new plan
 the budget owner must block unresolved invocations for that effect. Neither
 a locally well-formed usage string nor a valid client hash proves settlement.
 The gateway and end-to-end handover remain outstanding.
+
+Run the portfolio with --capacity under the installed Grabowski interpreter
+to size a read-only window of scope checks. Existing work precedes new work.
+Models on the same pool draw from the same headroom, including parent pools.
+The result is a planning estimate. A selected task still needs live scope and
+capability checks. No execution route, grant or slot has been reserved.
+
+The existing Bureau claim owns the task. Reuse its intent and attempt for
+handover. Use native Grabowski resource generations at the execution edge
+for scarce pool slots. The test Fence models this boundary only. Do not add a
+third coordinator lock or a Penny journal. Until native submission binds all
+required slots and verifies the claim, neither CLI mode can perform a pickup.

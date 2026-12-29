@@ -311,6 +311,7 @@ class BureauEventSource:
         self.cursor: Cursor | None = None
         self.known: set[str] = set()
         self.pending: deque[Wake] = deque()
+        self.pages = 0
 
     def reconcile(self) -> Iterable[Wake]:
         # Take the stream high water BEFORE the resource scan; tasks created
@@ -354,7 +355,6 @@ class BureauEventSource:
 
     def next(self, timeout: float) -> Wake | None:
         deadline = self.clock() + max(0, timeout)
-        pages = 0
         while not self.stop.is_set():
             if self.pending:
                 return self.pending.popleft()
@@ -363,15 +363,16 @@ class BureauEventSource:
             if self.cursor is None:
                 self.stop.wait(max(0, deadline - self.clock()))
                 return None
-            if pages >= 4:
+            if self.pages >= 4:
                 self.stop.wait(min(self.poll_seconds, max(0, deadline - self.clock())))
-                pages = 0
+                self.pages = 0
                 continue
             self.advance()
-            pages += 1
+            self.pages += 1
             if self.pending:
                 continue
             if self.cursor is not None and self.cursor.through is not None:
                 continue
             self.stop.wait(min(self.idle_seconds, max(0, deadline - self.clock())))
+            self.pages = 0
         return None

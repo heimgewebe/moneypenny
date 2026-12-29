@@ -163,6 +163,7 @@ class ModelResult:
     def verified_for(self, grant: Grant) -> bool:
         return bool(
             isinstance(self.decision, Decision)
+            and isinstance(self.decision.action, Action)
             and self.reservation_id == grant.reservation_id
             and self.planning_id == grant.planning_id
             and self.account_binding == grant.account_binding and self.model == grant.model
@@ -258,6 +259,8 @@ def classify(snapshot: Snapshot) -> Decision | None:
 
 
 def allowed(snapshot: Snapshot, decision: Decision) -> bool:
+    if not isinstance(decision.action, Action):
+        return False
     fixed = classify(snapshot)
     if fixed is not None:
         return decision.action == fixed.action and decision.route_id is None

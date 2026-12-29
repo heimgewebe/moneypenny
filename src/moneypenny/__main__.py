@@ -32,6 +32,7 @@ def main() -> int:
     mode.add_argument("--resource", action="append")
     mode.add_argument("--portfolio", action="store_true", help="rank native work and reconcile the leading bound PR")
     watch.add_argument("--gh", type=Path)
+    watch.add_argument("--capacity", action="store_true", help="read installed Grabowski capacity for scope checks")
     watch.add_argument("--bureau-sha256")
     watch.add_argument("--bureau-commit")
     watch.add_argument("--package-sha256")
@@ -68,7 +69,20 @@ def main() -> int:
             previous, delay = None, args.reconcile_seconds
             while not stop.is_set():
                 try:
-                    record = portfolio.scan()
+                    catalog = None
+                    if args.capacity:
+                        # Isolated installed module, no shell or user import path.
+                        result = subprocess.run(
+                            [sys.executable, "-I", "-B", "-c",
+                             "import json, grabowski_coding_agent_router as r; "
+                             "print(json.dumps(r.grabowski_coding_agent_catalog()))"],
+                            capture_output=True, check=True, timeout=30)
+                        if len(result.stdout) > 2_000_000:
+                            raise ValueError("oversized catalog")
+                        catalog = json.loads(result.stdout)
+                        if not isinstance(catalog, dict):
+                            raise ValueError("invalid catalog")
+                    record = portfolio.scan(catalog=catalog)
                 except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
                     record = {"advisory_only": True, "dispatch_authorized": False,
                               "error": type(exc).__name__, "decision": {"action": "wait"}}
@@ -80,6 +94,9 @@ def main() -> int:
                 previous = record
                 stop.wait(delay)
             return 0
+        if args.capacity or any(v is not None for v in (args.gh, args.bureau_sha256, args.bureau_commit,
+                                        args.package_sha256, args.state)):
+            parser.error("release pins and GitHub lookup require --portfolio")
         client = BureauReadClient(args.bureau)
         source = BureauEventSource(client, tuple(args.resource), stop, poll_seconds=args.poll_seconds)
         authority = ReadOnlyAuthority(client)

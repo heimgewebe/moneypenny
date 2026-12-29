@@ -70,7 +70,7 @@ class Portfolio:
         return _json([str(self.gh), "pr", "view", str(number), "--repo", repo,
                       "--json", "url,number,state,headRefOid,mergeCommit,isDraft"])
 
-    def scan(self) -> dict:
+    def scan(self, *, catalog: dict | None = None) -> dict:
         data = self.read("what-now", "--brief", "--limit", "100")
         rows = data.get("items")
         counts = _object(data.get("sample_counts"))
@@ -99,6 +99,8 @@ class Portfolio:
             "partial_sample": data["sample_truncated"] or sum(counts.values()) > len(rows),
             "sample_counts": counts,
         }
+        if catalog is not None:
+            report["capacity"] = capacity_window(ordered, catalog)
         if not ordered:
             decision = Decision(Action.WAIT, "no candidate in Bureau sample")
         else:
@@ -149,3 +151,55 @@ class Portfolio:
             raise ValueError("invalid merge commit")
         report["pr"]["merge"] = merge_id
         return existing_action(pr.get("state"), merge_id)
+
+
+def capacity_window(ordered: list[tuple], catalog: dict) -> dict:
+    """Budget parallel scope checks, never reservations or writer assignments.
+
+    Count logical pools, not models. More than one route can share the last
+    slot. Only the native launch transaction can actually hold that slot.
+    """
+    from .coordination_evidence import parse_native_catalog, _zero_policy
+
+    routes = parse_native_catalog(catalog)
+    pools = _object(catalog.get("quota_pools"))
+    runtime = _object(catalog.get("quota_pool_runtime"))
+    free: dict[str, int] = {}
+    groups = set()
+    for route in routes:
+        if not (route.catalog_current and route.runtime_status == "available"
+                and route.zero_marginal_policy and route.authority_role == "scoped_writer"):
+            continue
+        required = set()
+        for key in route.quota_pools:
+            chain = set()
+            while key is not None:
+                if not isinstance(key, str) or key in chain or key not in pools:
+                    raise ValueError("invalid native parent pool")
+                chain.add(key)
+                info = _object(pools[key])
+                usage = _object(runtime.get(key))
+                limit = _integer(info.get("max_concurrency"), minimum=1)
+                if _integer(usage.get("max_concurrency"), minimum=1) != limit:
+                    raise ValueError("capacity disagreement")
+                active = _integer(usage.get("active_sessions"))
+                free[key] = max(0, limit - active) if _zero_policy(info) else 0
+                key = info.get("parent_pool")
+            required.update(chain)
+        groups.add(tuple(sorted(required)))
+    initial = dict(free)
+    checks = []
+    # Already running work does not need another slot. A check only
+    # prioritizes inspection; scope, prior work and account remain unproven.
+    for action, task, _ in ordered:
+        if action not in ("check_handoff", "check_existing", "check_new"):
+            continue
+        possible = [g for g in groups if all(free[k] > 0 for k in g)]
+        if not possible:
+            break
+        group = min(possible, key=lambda g: (len(g), -min(free[k] for k in g), g))
+        for key in group:
+            free[key] -= 1
+        checks.append(task)
+    return {"catalog_sha256": _digest(catalog["validation"].get("catalog_sha256")),
+            "observed_free": initial, "scope_checks": checks, "reserved": False}

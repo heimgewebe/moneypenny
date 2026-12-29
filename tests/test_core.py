@@ -380,3 +380,11 @@ class Tests(unittest.TestCase):
             result = Coordinator(a, "dot", advisory_only=False).handle(self.event)
         self.assertEqual(result.receipt.outcome, Outcome.CONFIRMED)
         self.assertEqual(a.calls.count("apply"), 1)
+
+    def test_wire_string_wait_is_never_an_effect(self):
+        a, b = Authority(ready()), Budget()
+        m = Model(Decision("wait", "unvalidated JSON"))
+        c = Coordinator(a, "dot", budget=b, model=m, advisory_only=False)
+        self.assertEqual(c.handle(self.event).decision.action, Action.WAIT)
+        self.assertEqual(b.settlements, [Outcome.UNKNOWN])
+        self.assertNotIn("apply", a.calls)
