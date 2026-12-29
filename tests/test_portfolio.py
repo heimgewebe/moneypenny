@@ -243,6 +243,64 @@ class TestPortfolio(unittest.TestCase):
             main()
         self.assertEqual(exc.exception.code, 2)
 
+    def test_partial_routes_and_overlapping_pools(self):
+        from moneypenny.portfolio import capacity_window
+        from moneypenny.coordination_evidence import parse_native_catalog
+        pool = dict(max_concurrency=1, cost_mode="subscription_included",
+                    marginal_cost_usd=0, automatic_overage=False,
+                    payg_fallback_allowed=False, credits_allowed=False)
+        usage = dict(max_concurrency=1, active_sessions=0)
+        def writer(name, *keys):
+            return dict(route=name, quota_pools=list(keys), enabled=True,
+                        authority_role="scoped_writer", scoped_writer_capable=True,
+                        contrast_only=False, review_only=False,
+                        runtime_admission={"status": "available"})
+        routes = [writer("good", "a"), writer("other", "b")]
+        pools = {k: dict(pool) for k in "abpqrstu"}
+        runtime = {k: dict(usage) for k in pools}
+        catalog = dict(schema_version=2, validation=dict(valid=True, catalog_sha256="b" * 64),
+                       catalog_fresh=True, state_available=True, state_status="current",
+                       quota_pools=pools, quota_pool_runtime=runtime,
+                       models=[dict(provider_family="test", routes=routes)])
+        order = [("check_existing", "FIRST", {}), ("check_new", "SECOND", {})]
+        def checks():
+            report = capacity_window(order, catalog)
+            self.assertFalse(report["reserved"])
+            return report["scope_checks"]
+        self.assertEqual(checks(), ["FIRST", "SECOND"])
+        del routes[1]["quota_pools"]
+        for status in ("degraded", "unavailable", "available"):
+            with self.subTest(status=status):
+                routes[1]["runtime_admission"]["status"] = status
+                self.assertEqual(checks(), ["FIRST"])
+                with self.assertRaises(ValueError):
+                    parse_native_catalog(catalog)
+        routes[1] = writer("other", "b")
+        for bad in (None, dict(usage, active_sessions=1), dict(usage, max_concurrency=2)):
+            with self.subTest(bad=bad):
+                runtime["b"] = bad
+                self.assertEqual(checks(), ["FIRST"])
+        runtime["b"] = dict(usage)
+        for parent in ("missing", "b"):
+            with self.subTest(parent=parent):
+                pools["b"]["parent_pool"] = parent
+                report = capacity_window(order, catalog)
+                self.assertEqual(report["scope_checks"], ["FIRST"])
+                self.assertNotIn("b", report["observed_free"])
+        pools["a"]["parent_pool"] = pools["b"]["parent_pool"] = "p"
+        self.assertEqual(checks(), ["FIRST"])
+        pools["p"]["credits_allowed"] = True
+        self.assertEqual(checks(), [])
+        pools["p"] = dict(pool)
+        routes[:] = [writer("cross", "p", "q"), writer("left", "p", "r", "s"),
+                     writer("right", "q", "t", "u")]
+        for _ in range(2):
+            self.assertEqual(checks(), ["FIRST", "SECOND"])
+            routes.reverse()
+        routes.append(writer("left", "t"))
+        with self.assertRaises(ValueError):
+            checks()
+
     def test_one_slot_for_two_tasks_and_two_models(self):
         from moneypenny.portfolio import capacity_window
         pool = dict(max_concurrency=1, cost_mode="subscription_included",
@@ -281,7 +339,8 @@ class TestPortfolio(unittest.TestCase):
             parse_native_catalog(catalog)
         offline["runtime_admission"]["status"] = "available"
         with self.assertRaises(ValueError):
-            capacity_window(ordered, catalog)
+            parse_native_catalog(catalog)
+        self.assertEqual(capacity_window(ordered, catalog), r)
         offline.update(route="one", runtime_admission={"status": "unavailable"})
         with self.assertRaises(ValueError):
             capacity_window(ordered, catalog)
