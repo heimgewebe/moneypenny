@@ -113,7 +113,6 @@ class Portfolio:
                         if item[0] == "verify" and item[2].get("last_run") == verify_run]
             if (not _RUN.fullmatch(verify_run) or report["partial_sample"] or len(selected) != 1):
                 raise ValueError("unavailable verification run")
-            ordered = selected
         leading = next((a for a in _RANK if counts.get(a, 0)), None)
         if (data["sample_truncated"] or (leading is not None and
                 counts[leading] > sum(a == leading for a, _, _ in ordered))):
@@ -121,6 +120,8 @@ class Portfolio:
             report["decision"] = asdict(Decision(Action.RECONCILE, "incomplete leading cohort"))
             self.pins.check_manifest()
             return report
+        if verify_run is not None:
+            ordered = selected
         if not ordered:
             decision = Decision(Action.WAIT, "no candidate in Bureau sample")
         else:

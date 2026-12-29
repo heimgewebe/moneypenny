@@ -512,3 +512,18 @@ class TestPortfolio(unittest.TestCase):
         self.assertEqual(result["verification"]["head_checks"], dict.fromkeys(states, 1))
         self.assertTrue(result["verification"]["checks_may_be_partial"])
         self.assertFalse(result["verification"]["acceptance_written"])
+
+    def test_exact_run_uses_full_cohort_counts_before_narrowing(self):
+        class Many(NativeReads):
+            def read(self, *args):
+                result = super().read(*args)
+                if args[0] == "what-now":
+                    result["items"].insert(0, dict(self.row, task_id="T-SECOND", last_run=RUN[:-1] + "a"))
+                    result["sample_counts"]["verify"] += 1
+                return result
+
+        p = Many()
+        result = p.scan(verify_run=RUN)
+        self.assertEqual(result["run_id"], RUN)
+        self.assertIs(result["decision"]["action"], Action.VERIFY)
+        self.assertEqual(p.pull_calls, 2)
