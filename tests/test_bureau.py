@@ -115,6 +115,36 @@ class Tests(unittest.TestCase):
         self.assertFalse(s.source_complete)
         self.assertIs(classify(s).action, Action.RECONCILE)
 
+    def test_unavailable_stream_cannot_hide_frontier_or_advance(self):
+        from pathlib import Path
+        import subprocess
+        from unittest.mock import patch
+        from moneypenny.bureau import BureauReadClient, Pins, SourceMismatch
+        client = BureauReadClient(Path(__file__).resolve(), Pins(D, "c" * 40, B, Path("/state")))
+        client._identity = dict(module=dict(package_version="0.2.1"), state=dict(schema_version=7))
+        reply = json.loads(page(after_event_id=0, limit=1, status="unavailable",
+                                events=[], high_water_event_id=None, through_event_id=0,
+                                next_after_event_id=None, next_anchor_sha256=None,
+                                anchor_verified=False, has_more=None, filtered_count=None))
+        reply["result"]["source"]["state_schema_version"] = None
+        reply["runtime_identity"] = dict(module=dict(package_version="0.2.1"),
+                                         state=dict(schema_version=None))
+        def checked(*args):
+            return subprocess.CompletedProcess(args, 2, json.dumps(reply)), reply
+        with patch.object(client, "_checked", side_effect=checked), patch.object(client, "_manifest"), \
+                patch.object(client, "frontier", return_value=()) as frontier:
+            stream = BureauEventSource(client, ("repo.test",), Event())
+            self.assertEqual(stream.reconcile(), ())
+            frontier.assert_called_once_with("repo.test")
+            self.assertIsNone(stream.cursor)
+            reply["result"]["next_after_event_id"] = 1
+            with self.assertRaises(ValueError):
+                stream.reconcile()
+            reply["result"]["next_after_event_id"] = None
+            reply["result"]["source"]["state_schema_version"] = 6
+            with self.assertRaises(SourceMismatch):
+                stream.reconcile()
+
     def test_pinned_resource_reads_bind_launcher_manifest_schema_and_state(self):
         import subprocess
         import tempfile

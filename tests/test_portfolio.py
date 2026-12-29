@@ -258,6 +258,17 @@ class TestPortfolio(unittest.TestCase):
                        models=[dict(provider_family="test", routes=[
                            dict(route, route="one"), dict(route, route="two")])])
         ordered = [("check_existing", "B-OLD", {}), ("check_new", "A-NEW", {})]
+        class Partial(NativeReads):
+            def read(self, *args):
+                data = super().read(*args)
+                if args[0] == "what-now":
+                    data["sample_counts"]["check_existing"] = 1
+                return data
+        incomplete = Partial().scan(catalog=catalog)
+        self.assertEqual(incomplete["task_id"], T)
+        self.assertTrue(incomplete["partial_sample"])
+        self.assertEqual(incomplete["capacity"]["scope_checks"], [])
+        self.assertEqual(NativeReads().scan(catalog=catalog)["capacity"]["scope_checks"], ["A-NEW"])
         r = capacity_window(ordered, catalog)
         self.assertEqual(r["scope_checks"], ["B-OLD"])
         self.assertFalse(r["reserved"])

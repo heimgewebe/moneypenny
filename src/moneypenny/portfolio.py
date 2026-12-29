@@ -85,7 +85,9 @@ class Portfolio:
         }
         if catalog is not None:
             try:
-                report["capacity"] = capacity_window(ordered, catalog)
+                # Even a complete leader cannot order new work ahead of
+                # an omitted handoff. Keep pool telemetry, drop scope hints.
+                report["capacity"] = capacity_window([] if report["partial_sample"] else ordered, catalog)
             except (ValueError, TypeError, KeyError) as exc:
                 report["capacity"] = {"status": "unavailable", "scope_checks": [],
                                       "reason": diagnostic(exc), "reserved": False}
@@ -94,8 +96,7 @@ class Portfolio:
                 counts[leading] > sum(a == leading for a, _, _ in ordered))):
             report["native_action"] = leading
             report["decision"] = asdict(Decision(Action.RECONCILE, "incomplete leading cohort"))
-            if "capacity" in report:
-                report["capacity"]["scope_checks"] = []
+            self.pins.check_manifest()
             return report
         if not ordered:
             decision = Decision(Action.WAIT, "no candidate in Bureau sample")

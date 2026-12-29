@@ -364,11 +364,22 @@ class BureauReadClient:
         source = _object(_object(envelope.get("result")).get("source"))
         version = self._identity["module"].get("package_version")
         schema = self._identity["state"]["schema_version"]
+        runtime_schema = _object(small.get("state")).get("schema_version", False)
+        result_schema = source.get("state_schema_version", False)
+        # Bureau can report a failed read before it opens the StateStore.
+        # Only an empty, non-advancing event failure may lack both schemas.
+        result = envelope["result"]
+        unavailable = (args[0] == "coordination-events" and proc.returncode == 2
+                       and result.get("status") == "unavailable"
+                       and runtime_schema is None and result_schema is None
+                       and result.get("high_water_event_id") is None
+                       and result.get("anchor_verified") is False)
+        verified = (type(runtime_schema) is int and type(result_schema) is int
+                    and runtime_schema == result_schema == schema)
         if (not isinstance(version, str) or not version
                 or _object(small.get("module")).get("package_version") != version
                 or source.get("package_version") != version
-                or _object(small.get("state")).get("schema_version") != schema
-                or source.get("state_schema_version") != schema):
+                or not (verified or unavailable)):
             self._identity = None
             raise SourceMismatch("coordination source changed")
         return proc
