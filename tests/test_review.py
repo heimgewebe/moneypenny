@@ -276,16 +276,22 @@ class ReviewTest(unittest.TestCase):
 
         # Execute the actual child program with a controlled operator.
         pickup, core = Mock(), Mock()
+        expected = dict(run_id="run", worker_id="grabowski-primary", task_id="task", attempt=1,
+                        envelope_sha256="b" * 64, workspace_path="/test", workspace_branch="feature")
+        generation = [{"resource_key": "repo:/test", "generation": 1}]
         lease = dict(status="active-bound", binding=dict(
-            lease_snapshots=[{"generation": 1}], owner_id="bureau-run:run", min_expires_at_unix=1211))
-        status = dict(coordination=dict(status="coordinated", blocking=False, lease=lease,
-                                        run=dict(run_id="run", state="assigned")),
-                      execution_binding=dict(actively_bound=True, external_binding=dict(present=False)))
+            task_id="task", resource_keys=["repo:/test"], lease_snapshots=generation,
+            owner_id="bureau-run:run", min_expires_at_unix=1211))
+        status = dict(run_id="run", journal_available=True,
+                      coordination=dict(status="coordinated", blocking=False, lease=lease,
+                                        run=dict(expected, state="assigned")),
+                      execution_binding=dict(run_id="run", worker_id="grabowski-primary",
+                                             actively_bound=True, external_binding=dict(present=False)))
         pickup.grabowski_bureau_pickup_status.return_value = status
         core.grabowski_job_start.return_value = dict(dispatch_outcome="started", unit="job")
         with patch("moneypenny.review.subprocess.run", side_effect=TimeoutError) as proc:
             with self.assertRaises(TimeoutError):
-                _bounded_start(_assignment=("run", [{"generation": 1}], _REVIEW_SECONDS))
+                _bounded_start(cwd="/test", _assignment=(expected, generation, _REVIEW_SECONDS))
         code = proc.call_args.args[0][-1]
         release = Path(sys.executable).parent.parent
 
@@ -302,14 +308,25 @@ class ReviewTest(unittest.TestCase):
                     self.assertEqual(exc.code, 0)
             return json.loads(output.getvalue())
 
-        for obj, change in [(lease["binding"], dict(min_expires_at_unix=1210)),
+        live = status["coordination"]["run"]
+        for field in expected:
+            with patch.dict(live):
+                del live[field]
+                self.assertEqual(invoke()["dispatch_outcome"], "not_started")
+            with patch.dict(live, {field: True if field == "attempt" else "other"}):
+                self.assertEqual(invoke()["dispatch_outcome"], "not_started")
+        for obj, change in [(status, dict(journal_available=False)),
+                            (status["execution_binding"], dict(run_id="another")),
+                            (status["execution_binding"], dict(worker_id="another")),
+                            (lease["binding"], dict(task_id="another")),
+                            (lease["binding"], dict(min_expires_at_unix=1210)),
                             (lease["binding"], dict(lease_snapshots=[{"generation": 2}])),
                             (status["execution_binding"], dict(actively_bound=False))]:
             with patch.dict(obj, change):
                 self.assertEqual(invoke(), {"dispatch_outcome": "not_started", "unit": None})
         core.grabowski_job_start.assert_not_called()
         self.assertEqual(invoke(), {"dispatch_outcome": "started", "unit": "job"})
-        core.grabowski_job_start.assert_called_once_with()
+        core.grabowski_job_start.assert_called_once_with(cwd="/test")
         core.grabowski_job_start.return_value = {"dispatch_outcome": "not_started"}
         self.assertEqual(invoke(), {"dispatch_outcome": "not_started"})
 

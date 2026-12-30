@@ -192,17 +192,30 @@ if Path(sys.executable) != release / 'bin/python3':
 assignment = request.pop("_assignment")
 if assignment is not None:
     from grabowski_bureau_pickup import grabowski_bureau_pickup_status
-    run, generation, margin = assignment
+    expected, generation, margin = assignment
+    run = expected["run_id"]
     status = grabowski_bureau_pickup_status(run)
     coord = status["coordination"]
     lease = coord["lease"]
-    if (coord["status"] != "coordinated" or coord["blocking"] is not False
-            or coord["run"]["run_id"] != run or coord["run"]["state"] != "assigned"
-            or status["execution_binding"]["actively_bound"] is not True
-            or status["execution_binding"]["external_binding"]["present"] is not False
+    live = coord["run"]
+    execution = status["execution_binding"]
+    if (status.get("run_id") != run or status.get("journal_available") is not True
+            or coord.get("status") != "coordinated" or coord.get("blocking") is not False
+            or live.get("state") != "assigned" or live.get("worker_id") != "grabowski-primary"
+            or type(live.get("attempt")) is not int or live["attempt"] < 1
+            or any(not expected.get(k) or live.get(k) != expected[k] for k in (
+                "run_id", "worker_id", "task_id", "attempt", "envelope_sha256",
+                "workspace_path", "workspace_branch"))
+            or request.get("cwd") != live["workspace_path"]
+            or execution.get("run_id") != run or execution.get("worker_id") != live["worker_id"]
+            or execution.get("actively_bound") is not True
+            or execution["external_binding"].get("present") is not False
             or lease["status"] != "active-bound" or not generation
+            or lease["binding"].get("task_id") != expected["task_id"]
+            or lease["binding"].get("resource_keys") != [generation[0]["resource_key"]]
             or lease["binding"]["lease_snapshots"] != generation
             or lease["binding"]["owner_id"] != "bureau-run:" + run
+            or type(lease["binding"].get("min_expires_at_unix")) is not int
             or lease["binding"]["min_expires_at_unix"] <= time.time() + margin):
         print(json.dumps({"dispatch_outcome": "not_started", "unit": None}))
         sys.exit(0)
@@ -315,7 +328,7 @@ def _submit(start, argv, path, binding):
     return {"action": "reconcile", "error": "invalid acknowledgement"}
 
 
-def _workspace(revision):
+def _workspace(revision, *, registration=None):
     from grabowski_bureau_pickup import grabowski_bureau_pickup_status
 
     pull = json.loads(subprocess.run(
@@ -334,6 +347,11 @@ def _workspace(revision):
     files = pull["changed_files"]
     if type(files) is not int or files < 1:
         raise ValueError("missing PR size")
+    if registration is not None:
+        if type(run.get("attempt")) is not int or run["attempt"] < 1:
+            raise ValueError("invalid review registration attempt")
+        registration.update({k: run[k] for k in ("run_id", "worker_id", "task_id", "attempt",
+                                                  "envelope_sha256", "workspace_path", "workspace_branch")})
     return path, lease["lease_snapshots"], files
 
 
@@ -387,8 +405,10 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
     if not provenance or provenance["review_route"]["route_id"] != route:
         raise ValueError("selected reviewer differs from native role")
 
+    registration = {}
+
     def preflight():
-        if (_workspace(revision) != (path, generation, files)
+        if (_workspace(revision, registration=registration) != (path, generation, files)
                 or _select(author, qualify, files, route) != (route, prefix, account, pools)
                 or not _read_only(prefix)):
             raise ValueError("assignment or reviewer changed")
@@ -409,7 +429,7 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
             raise ValueError("review source changed during admission")
 
     def register(**request):
-        return _bounded_start(_assignment=(revision.run, generation, _REVIEW_SECONDS), **request)
+        return _bounded_start(_assignment=(registration, generation, _REVIEW_SECONDS), **request)
 
     result = _reserved_review(pools, revision.run, preflight,
                               lambda: _submit(register, argv, path, binding), wait=wait)
