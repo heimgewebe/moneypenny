@@ -74,10 +74,8 @@ def _reviewer(catalog, author, qualification):
     if not (catalog["validation"]["valid"] is True and catalog["state_status"] == "current"
             and catalog["catalog_fresh"] is True and catalog["state_available"] is True
             and catalog["automatic_execution_authorized"] is True
-            and _zero_policy(catalog["quota_pools"]["claude-pro"])
-            and (pool["status"] == "available" or (qualification and pool["status"] == "unknown"))
-            and type(pool["active_sessions"]) is int and pool["active_sessions"] == 0
-            and type(pool["max_concurrency"]) is int and pool["max_concurrency"] > 0
+            and _free(catalog, "claude-pro", review_harness="claude" if qualification else None)
+            and pool["active_sessions"] == 0
             and picker["status"] == "observed" and picker["account_binding_sha256"]):
         raise ValueError("review requires current subscription and free capacity")
     for family in ([qualification] if qualification else ["opus", "sonnet"]):

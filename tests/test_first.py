@@ -262,8 +262,9 @@ class FirstPickup(TestCase):
         with self.assertRaises(ValueError):
             native.ready(dict(self.run, reservations=[1]), self.handoff)
         with patch("moneypenny.native.time.time", return_value=100):
-            binding["min_expires_at_unix"] = 580
-            with self.assertRaises(ValueError):
-                native.ready(self.run, self.handoff)
-            binding["min_expires_at_unix"] += 1
+            for expiry in (580, True, None, "581", 581.0, float("nan"), float("inf")):
+                binding["min_expires_at_unix"] = expiry
+                with self.subTest(expiry=expiry), self.assertRaises(ValueError):
+                    native.ready(self.run, self.handoff)
+            binding["min_expires_at_unix"] = 581
             native.ready(self.run, self.handoff)

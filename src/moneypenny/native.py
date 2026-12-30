@@ -201,6 +201,7 @@ class Native:
                 or binding["task_id"] != run["task_id"] or binding["resource_keys"] != handoff["resource_keys"]
                 or not binding["lease_snapshots"]
                 or binding["lease_snapshots"] != coord["stored_lease_binding"]["lease_snapshots"]
+                or type(binding.get("min_expires_at_unix")) is not int
                 or binding["min_expires_at_unix"] <= time.time() + handoff["runtime_seconds"] + 300):
             raise ValueError("executor lease not current")
 

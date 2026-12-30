@@ -365,7 +365,15 @@ class ReviewTest(unittest.TestCase):
         pool["status"] = "unknown"
         with self.assertRaises(ValueError):
             _reviewer(catalog, "openai", None)
-        self.assertEqual(_reviewer(catalog, "openai", "opus")[0], "review")
+        for reason in (None, "wrong_account", "authentication_failed"):
+            with patch.dict(pool, reason=reason), self.assertRaises(ValueError):
+                _reviewer(catalog, "openai", "opus")
+        for reason in ("quota_window_expired", "no_current_provider_event"):
+            with patch.dict(pool, reason=reason):
+                self.assertEqual(_reviewer(catalog, "openai", "opus")[0], "review")
+                for status in ("available", "unknown"):
+                    with patch.dict(pool, status=status, cooldown_until="later"), self.assertRaises(ValueError):
+                        _reviewer(catalog, "openai", "opus")
 
     @unittest.skipUnless(origin, "installed operator integration")
     def test_concurrent_processes_restart_and_lost_response(self):
