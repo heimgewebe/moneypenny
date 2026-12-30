@@ -38,9 +38,10 @@ class OpenAIWork:
         binding = status["execution_binding"]
         if (status["run_id"] != self.run or run["run_id"] != self.run
                 or run["task_id"] != self.task or run["envelope_sha256"] != self.envelope
-                or run["worker_id"] != "grabowski-primary" or run["attempt"] != 1):
+                or run["worker_id"] != "grabowski-primary" or type(run["attempt"]) is not int
+                or run["attempt"] != 1):
             raise ValueError("assignment identity changed")
-        if (run["state"] != "assigned" or c["status"] != "coordinated"
+        if (run["state"] != "assigned" or c["status"] != "coordinated" or c.get("blocking") is not False
                 or c["lease"]["status"] != "active-bound"
                 or binding["actively_bound"] is not True
                 or binding["external_binding"]["present"] is not False):

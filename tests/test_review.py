@@ -48,11 +48,17 @@ class ReviewTest(unittest.TestCase):
             lease = dict(status="active-bound", binding=dict(owner_id="bureau-run:run",
                          task_id=t.task, resource_keys=["repo:" + str(root / "example")]))
             status = dict(journal_available=True, run_id=t.run, execution_binding=execution,
-                          coordination=dict(status="coordinated", run=run, lease=lease))
+                          coordination=dict(status="coordinated", blocking=False, run=run, lease=lease))
             pull = dict(number=7, state="open", draft=False,
                         head=dict(repo={"full_name": t.repo}, ref="b", sha=t.head),
                         base=dict(repo={"full_name": t.repo}, ref="main", sha=t.base))
             self.assertEqual(t.checkout(status, pull), path)
+            for value in (True, None, 0, "false"):
+                with patch.dict(status["coordination"], blocking=value), self.assertRaises(ValueError):
+                    t.checkout(status, pull)
+            with patch.dict(status["coordination"]), self.assertRaises(ValueError):
+                del status["coordination"]["blocking"]
+                t.checkout(status, pull)
             for obj, key, value in [(execution, "actively_bound", False),
                                     (execution["external_binding"], "present", True),
                                     (lease, "status", "active-binding-drift"),

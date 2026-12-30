@@ -22,7 +22,7 @@ def status():
                owner_id="bureau-run:" + work.run, metadata_sha256="e" * 64,
                acquired_at_unix=1, updated_at_unix=1, expires_at_unix=4102444800)
     lease = dict(status="active-bound", binding={"lease_snapshots": [row]})
-    return dict(run_id=work.run, coordination=dict(run=run, status="coordinated", lease=lease),
+    return dict(run_id=work.run, coordination=dict(run=run, status="coordinated", blocking=False, lease=lease),
                 execution_binding=dict(actively_bound=True, external_binding={"present": False}))
 
 
@@ -54,6 +54,15 @@ class TestUptake(unittest.TestCase):
             dirty = " M file"
             self.assertEqual(u.uptake(work)["action"], "reconcile")
             api.assert_not_called()
+
+    def test_only_explicitly_nonblocking_assignments_reach_planning(self):
+        for value in (True, None, 0, "false"):
+            s = status()
+            s["coordination"]["blocking"] = value
+            self.assertIsNone(work.assignment(s))
+        del s["coordination"]["blocking"]
+        self.assertIsNone(work.assignment(s))
+        self.assertEqual(work.assignment(status()), branch)
 
     def test_identity(self):
         for key, value in (("run_id", "other"), ("attempt", 2), ("worker_id", "other"),

@@ -42,7 +42,7 @@ class Revision:
         repo = Path.home() / "repos" / name
         path = Path(run["workspace_path"])
         if not (status["journal_available"] is True and status["run_id"] == self.run
-                and coordination["status"] == "coordinated"
+                and coordination["status"] == "coordinated" and coordination.get("blocking") is False
                 and execution["actively_bound"] is True and execution["run_id"] == self.run
                 and execution["external_binding"]["present"] is False
                 and run["state"] == "assigned" and run["worker_id"] == "grabowski-primary"
