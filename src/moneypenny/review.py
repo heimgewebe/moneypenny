@@ -121,7 +121,7 @@ def _automatic(catalog, plan, author, resolve, selected=None):
                 or item["execution_eligible_if_separately_authorized"] is not True
                 or item["review_only"] is not True or not pools):
             continue
-        if not all(_free(catalog, pool) for pool in pools):
+        if not all(_free(catalog, pool, review_harness=harness) for pool in pools):
             continue
         contract = resolve(item["route"])
         if (contract["catalog_sha256"] != plan["catalog_sha256"]
@@ -136,12 +136,17 @@ def _automatic(catalog, plan, author, resolve, selected=None):
     raise ValueError("no independent subscription capacity")
 
 
-def _free(catalog, key):
+def _free(catalog, key, *, review_harness=None):
     pool = catalog["quota_pool_runtime"].get(key)
     if not isinstance(pool, dict) or key not in catalog["quota_pools"]:
         return False
     used, limit = pool["active_sessions"], pool["max_concurrency"]
-    return (_zero_policy(catalog["quota_pools"][key]) and pool["status"] == "available"
+    # An expired observation is not exhaustion. Only the local Claude
+    # reviewer has a live account and no-overage gate before submission.
+    expired = (review_harness == "claude" and key == "claude-pro"
+               and pool["status"] == "unknown" and pool.get("reason") == "quota_window_expired"
+               and pool.get("cooldown_until") is None)
+    return (_zero_policy(catalog["quota_pools"][key]) and (pool["status"] == "available" or expired)
             and type(used) is int and type(limit) is int and 0 <= used < limit)
 
 

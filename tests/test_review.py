@@ -134,6 +134,24 @@ class ReviewTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _automatic(catalog, plan, "xai", resolve)
 
+    def test_expired_review_measurement_only(self):
+        from moneypenny.review import _free
+        key = "claude-pro"
+        pool = dict(status="unknown", reason="quota_window_expired", active_sessions=0, max_concurrency=1)
+        price = dict(cost_mode="subscription_included", marginal_cost_usd=0, credits_allowed=False,
+                     payg_fallback_allowed=False, automatic_overage=False)
+        doc = dict(quota_pool_runtime={key: pool}, quota_pools={key: price})
+        self.assertTrue(_free(doc, key, review_harness="claude"))
+        self.assertFalse(_free(doc, key))
+        self.assertFalse(_free(doc, key, review_harness="codex"))
+        for change in (dict(status="exhausted"), dict(reason="wrong_account"), dict(active_sessions=1),
+                       dict(cooldown_until="later"), dict(status="blocked")):
+            with patch.dict(pool, change):
+                self.assertFalse(_free(doc, key, review_harness="claude"))
+        for flag in ("credits_allowed", "automatic_overage", "payg_fallback_allowed"):
+            with patch.dict(price, {flag: True}):
+                self.assertFalse(_free(doc, key, review_harness="claude"))
+
     @patch("moneypenny.review._require_operator_release")
     def test_native_reservation_lifetime(self, check):
         resources = Mock()
