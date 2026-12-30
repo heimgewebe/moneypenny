@@ -1,0 +1,178 @@
+"""Live operator binding for first pickup. No shadow registry or executor."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+from .bureau import BureauReadClient, Pins
+from .first import LocalApproval, WORKER, first, _local
+from .review import _require_operator_release
+
+
+class Native:
+    def __init__(self):
+        _require_operator_release()
+        import grabowski_bureau_pickup as p
+        import grabowski_tasks as tasks
+
+        self.p = p
+        self.tasks = tasks
+        self.binding = p._canonical_registry_binding()
+        identity = self.binding["identity"]
+        home = Path.home()
+        self.root = home / ".local/state/bureau"
+        self.db = self.root / "bureau.sqlite3"
+        self.registry = Path(identity["registry_root"])
+        install = home / ".local/share/bureau"
+        manifest = install / "deployment-manifest.json"
+        launcher = home / ".local/bin/bureau"
+        if os.environ.get("BUREAU_RUNTIME_MANIFEST", str(manifest)) != str(manifest):
+            raise ValueError("unexpected Bureau manifest")
+        pins = Pins(identity["launcher_sha256"], "", "", self.db, manifest).for_scan(launcher)
+        if pins.scan_digest != identity["manifest_sha256"] or pins.commit != identity["source_commit"]:
+            raise ValueError("registry drift")
+        self.client = BureauReadClient(launcher, pins)
+        self.client.full("runtime-identity")
+        pins.check_manifest()
+        release = Path(json.loads(manifest.read_bytes())["immutable_release_path"])
+        if release.resolve(strict=True) != release or release.parent != install / "releases":
+            raise ValueError("unexpected immutable release")
+        self.source = release / "src"
+        self.verify()
+        sys.path.insert(0, str(self.source))
+        try:
+            from bureau import effect_scope, grabowski_adapter, runtime_identity, v2
+            from bureau.read_only_state import ReadOnlyStateStore
+        finally:
+            sys.path.pop(0)
+        if any(Path(module.__file__).resolve().parent != self.source / "bureau"
+               for module in (effect_scope, grabowski_adapter, runtime_identity, v2)):
+            raise ValueError("Bureau import drift")
+        self.v2 = v2
+        self.adapter_module = grabowski_adapter
+        self.reader = ReadOnlyStateStore(self.db, self.root)
+        self._store = None
+        self._scope = effect_scope
+        self._runtime = runtime_identity
+
+    def verify(self):
+        _require_operator_release()
+        self.p._assert_registry_binding(self.binding)
+        self.client.pins.check_manifest()
+
+    def survey(self):
+        rows = self.client.full("frontier", "--resource", "repo.moneypenny")["result"]
+        ready = [r["task_id"] for r in rows if r["effective_state"] == "ready"]
+        candidates = [i for i in ready if _local(self.reader.task_spec(i)["spec"]["execution"])]
+        return dict(action="WAIT", ready=len(ready), supported=len(candidates),
+                    reason="operator approval required" if candidates else "no native executor contract")
+
+    def observe(self, task):
+        return self.client.snapshot(task)
+
+    def spec(self, approval):
+        row = self.reader.task_spec(approval.task)
+        if (row["revision"] != approval.revision or row["spec_sha256"] != approval.digest
+                or row["spec"]["id"] != approval.task):
+            raise ValueError("TaskSpec changed")
+        return row["spec"]
+
+    def _effect(self):
+        self.verify()
+        identity = self._runtime.bureau_runtime_identity(self.registry, state_path=self.db)
+        self.client.pins.verify(identity)
+        blocked, scope = self._scope.canonical_coordination_state_binding(
+            state_root_value=str(self.root), state_db_value=str(self.db),
+            registry_root=self.registry, runtime_identity=identity)
+        if (blocked is not None or not scope or scope["state_db"] != str(self.db)
+                or scope["state_root"] != str(self.root) or not scope["state_db_existed_at_binding"]
+                or scope["registry_source_commit"] != self.client.pins.commit):
+            raise ValueError("coordination authority unavailable")
+        self.p.operator._require_operator_mutation("bureau_mutation", path=str(self.root))
+
+    @property
+    def store(self):
+        self._effect()
+        if self._store is None:
+            self._store = self.v2.StateStore(self.db, self.root)
+        return self._store
+
+    def contract(self, spec):
+        self._effect()
+        self.reg = self.v2.Registry.load(self.registry)
+        task = self.v2._task_from_authoritative_spec(spec, "", decoded_json=True)
+        keys = sorted(self.v2.grabowski_resource_keys_for_task(self.reg.resources, task))
+        workspace = any(k.startswith("repo:") for k in keys)
+        if not keys or any(k.startswith("bureau:") for k in keys):
+            raise ValueError("unsupported resource scope")
+        self.adapter = self.adapter_module.GrabowskiTaskAdapter(source_root=self.source)
+        if self.adapter.tasks is not self.tasks:
+            raise ValueError("executor import drift")
+        return task.sha256, keys, sorted(set(task.capabilities) | {"grabowski"}), workspace
+
+    def preflight(self, cfg, workspace):
+        if (self.tasks._validate_command(cfg["argv"]) != cfg["argv"]
+                or self.p.operator._job_runtime(cfg["runtime_seconds"]) != cfg["runtime_seconds"]
+                or not Path(cfg["argv"][0]).is_file() or not os.access(cfg["argv"][0], os.X_OK)
+                or Path(cfg["argv"][0]).resolve().is_relative_to("/nix/store") is False
+                or self.tasks._resolve_task_dispatch_host("heim-pc")[1]["transport"] != "local"
+                or (not workspace and (not cfg.get("cwd")
+                    or self.tasks._validate_cwd("heim-pc", cfg["cwd"]) != cfg["cwd"]))):
+            raise ValueError("unsupported local handoff")
+        self.p.operator._require_operator_mutation("durable_job")
+
+    def pickup(self, request):
+        return self.p.grabowski_bureau_pickup_execute(request)
+
+    def readback(self, rid, approval):
+        self.verify()
+        status = self.p.grabowski_bureau_pickup_status(rid)
+        if (not status["journal_available"] or status["root_binding_source"] != "journal-bound"
+                or status["registry_binding_sha256"] != self.binding["identity"]["binding_sha256"]
+                or status["coordination_root"] != str(self.root)):
+            raise ValueError("unbound journal")
+        run = self.reader.run(rid)
+        envelope = self.v2._claim_bound_envelope(self.reader, rid, run["envelope_sha256"])
+        auth = envelope["claim_intent"]["operator_approval"]
+        if (run["run_id"] != rid or auth["reference"] != rid or auth["source"] != approval.source()
+                or auth["approved"] is not True or auth["reviewer"] != WORKER
+                or auth["level"] != "operator" or auth["task_id"] != approval.task):
+            raise ValueError("foreign assignment")
+        return run, self.v2.grabowski_handoff(self.reg, self.reader, rid)
+
+    def ready(self, run, handoff):
+        self.preflight(handoff, False)
+        status = self.p.grabowski_bureau_pickup_status(run["run_id"])
+        coord = status["coordination"]
+        lease = coord["lease"]
+        binding = lease["binding"]
+        if (coord["status"] != "coordinated" or coord["blocking"] is not False
+                or status["execution_binding"]["actively_bound"] is not True
+                or lease["status"] != "active-bound" or not run["reservations"]
+                or binding["owner_id"] != "bureau-run:" + run["run_id"]
+                or binding["task_id"] != run["task_id"] or binding["resource_keys"] != handoff["resource_keys"]
+                or not binding["lease_snapshots"]
+                or binding["lease_snapshots"] != coord["stored_lease_binding"]["lease_snapshots"]
+                or binding["min_expires_at_unix"] <= time.time() + handoff["runtime_seconds"] + 300):
+            raise ValueError("executor lease not current")
+        self.verify()
+
+    def check_receipt(self, external, handoff):
+        expected = self.adapter_module._bureau_operation_identity(handoff)
+        record = self.tasks._row_raw(external)
+        actual = self.tasks._persisted_task_operation_identity(record)
+        launcher = json.loads(record["launcher_json"])
+        if (not actual or any(actual.get(k) != v for k, v in expected.items())
+                or record["task_id"] != external or launcher.get("bureau_executor_run") != handoff["run_id"]
+                or actual["canonical_cwd"] != handoff["cwd"]):
+            raise ValueError("unrelated executor receipt")
+
+
+def cycle(*approved):
+    """Only trusted systemd ExecStart arguments may delegate an exact local task."""
+    grant = None
+    if approved:
+        task, revision, digest, attempt = approved
+        grant = LocalApproval(task, int(revision), digest, int(attempt))
+    return first(Native(), grant)
