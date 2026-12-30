@@ -341,7 +341,7 @@ def _select(author, qualify, files, selected=None):
         account = inventory["account_binding_sha256"]
         if (inventory["status"] != "observed" or not account
                 or prefix[2] in inventory["qualification_required"]):
-            raise ValueError("unknown review account")
+            raise ReviewUnavailable("unknown review account")
     return route, prefix, account, pools
 
 
@@ -449,7 +449,7 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
             raise ValueError("reviewer changed")
         if prefix[0] == "claude":
             if not account or claude_review_cost_defect(command, str(path)) or claude_account_binding() != account:
-                raise ValueError("Claude subscription changed")
+                raise ReviewUnavailable("Claude subscription changed or cost protection unverified")
         else:
             from grabowski_codex_preflight import require_codex_review_preflight
             check = require_codex_review_preflight(command, provenance["review_route"])

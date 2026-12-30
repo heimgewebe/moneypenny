@@ -186,7 +186,7 @@ class ReviewTest(unittest.TestCase):
             for defect, account in [("overage", "account"), (None, "other")]:
                 router.claude_review_cost_defect.return_value = defect
                 cli.claude_account_binding.return_value = account
-                with self.assertRaisesRegex(ValueError, "Claude subscription changed"):
+                with self.assertRaisesRegex(review.ReviewUnavailable, "Claude subscription changed"):
                     review.first_review(self.target, author="openai")
                 send.assert_not_called()
             router.coding_agent_pre_dispatch_admission.assert_not_called()
