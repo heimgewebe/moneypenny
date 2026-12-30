@@ -28,15 +28,18 @@ def status():
 
 class TestUptake(unittest.TestCase):
     def test_clean_merge_cannot_hide_unintegrated_first_parent(self):
+        first_tree = "base-tree"
+
         def fake_git(argv, **kwargs):
-            args = argv[4:]
+            self.assertEqual(argv[2], "--no-optional-locks")
+            args = argv[5:]
             if args[0] == "symbolic-ref":
                 value = "refs/heads/" + branch
             elif args[0] == "status":
                 value = ""
             elif args[0] == "rev-parse":
                 value = {"HEAD": "tip", "refs/remotes/origin/main": "main",
-                         "tip^{tree}": "changed"}.get(args[1], "base-tree")
+                         "tip^{tree}": "changed", "first^{tree}": first_tree}.get(args[1], "base-tree")
             elif args[0] == "rev-list":
                 self.assertEqual(args[1:], ["--max-count=1", "first", "--not", "main"])
                 value = hidden
@@ -55,6 +58,11 @@ class TestUptake(unittest.TestCase):
             with patch.object(u, "_api", return_value=[row]) as api:
                 self.assertEqual(u._local(work, branch), ("tip", "main"))
                 api.assert_called_once_with("repos/heimgewebe/moneypenny/commits/main/pulls")
+                first_tree = "discarded-content"
+                with self.assertRaises(u._LocalHold):
+                    u._local(work, branch)
+                self.assertEqual(api.call_count, 1)
+                first_tree = "base-tree"
                 for change in (dict(merged_at=None), dict(merge_commit_sha="foreign"),
                                dict(head=dict(sha="hidden", repo=repo)), dict(base=dict(ref="side", repo=repo))):
                     with patch.dict(row, change), self.assertRaises(u._LocalHold):
@@ -67,7 +75,8 @@ class TestUptake(unittest.TestCase):
 
     def test_history_boundary_and_dirty_checkout(self):
         def fake_git(argv, **kwargs):
-            args = argv[4:]
+            self.assertEqual(argv[2], "--no-optional-locks")
+            args = argv[5:]
             cmd = args[0]
             if cmd == "symbolic-ref":
                 value = "refs/heads/" + branch
@@ -186,8 +195,13 @@ class TestUptake(unittest.TestCase):
         after["coordination"]["lease"]["binding"]["lease_snapshots"][0]["updated_at_unix"] = 2
         read.side_effect = [before, after]
         api.side_effect = [{"id": 42}, [pr]]
-        with self.assertRaises(ValueError):
-            u.uptake(work)
+        self.assertEqual(u.uptake(work)["action"], "WAIT")
+        send.assert_not_called()
+        read.side_effect = [before, before]
+        api.side_effect = [{"id": 42}, [pr]]
+        send.side_effect = u.AssignmentChanged("expired while planning")
+        self.assertEqual(u.uptake(work)["action"], "WAIT")
+        send.reset_mock()
         read.side_effect = [before]
         api.side_effect = [{"id": 11}]
         with self.assertRaises(ValueError):

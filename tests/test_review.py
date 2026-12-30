@@ -142,6 +142,9 @@ class ReviewTest(unittest.TestCase):
             return dict(item, route_id=route, authority="advisory_only", automatic_patch_apply=False,
                         catalog_sha256=plan["catalog_sha256"])
 
+        from moneypenny.review import ReviewUnavailable
+        with self.assertRaises(ReviewUnavailable):
+            _automatic(catalog, dict(plan, reviewers=[]), "xai", resolve)
         self.assertEqual(_automatic(catalog, plan, "xai", resolve)[0], a["route"])
         self.assertEqual(_automatic(catalog, plan, "anthropic", resolve)[0], b["route"])
         with patch.dict(plan, external_review_selection_allowed=False), self.assertRaises(ValueError):
@@ -390,6 +393,15 @@ class ReviewTest(unittest.TestCase):
             cwd="/test", decision_review_binding={"first_attempt_only": True, "expected_bureau_lease": generation[0]})
         core.grabowski_job_start.return_value = {"dispatch_outcome": "not_started"}
         self.assertEqual(invoke(), {"dispatch_outcome": "not_started"})
+        core.JobNotStarted = type("JobNotStarted", (RuntimeError,), {})
+        resources.BureauLeaseChanged = type("BureauLeaseChanged", (PermissionError,), {})
+        for refusal in (core.JobNotStarted, resources.BureauLeaseChanged):
+            core.grabowski_job_start.side_effect = refusal("refused")
+            self.assertEqual(invoke(), {"dispatch_outcome": "not_started", "unit": None})
+        for unknown in (RuntimeError, PermissionError, TimeoutError):
+            core.grabowski_job_start.side_effect = unknown("refused")
+            with self.assertRaises(unknown):
+                invoke()
 
     def test_registration_timeout_never_retries(self):
         from moneypenny.review import _bounded_start

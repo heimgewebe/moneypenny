@@ -91,6 +91,10 @@ class Coordination(unittest.TestCase):
             self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "REVIEW")
         candidate["approach_summary"] = "REVIEW for race conditions"
         self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "REVIEW")
+        with patch.dict(s, request_id=request + "-r1"), patch.dict(manifest, request_id=request + "-r1"):
+            self.assertEqual(c._decision(s, r, "/test", "one", manifest, successor=True)["action"], "REVIEW")
+            with self.assertRaises(ValueError):
+                c._decision(s, r, "/test", "one", manifest)
         with patch.dict(s["task"], attempt=True):
             self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "reconcile")
         for obj, key, value in [(budget, "requested_max_usd", False), (s, "request_id", "foreign"), (s, "expected_head", "0" * 40),
@@ -146,6 +150,69 @@ class Coordination(unittest.TestCase):
                              c._admission_summary(plan.return_value))
             guard.assert_called_once_with({"expires_at_unix": 4102444800}, repo=target().repo,
                                           workspace=Path.cwd(), runtime_seconds=780, keys=["a", "b"])
+
+    def test_only_proven_refusal_can_use_one_guarded_successor(self):
+        from contextlib import nullcontext
+        native = Mock()
+        original = c._identity(target())[0]
+        retry = original + "-r1"
+        native._competition_id.side_effect = lambda provider, mode, digest, req: "id-" + req
+        refused = dict(schema_version=2, phase="start_reconciliation", manifest_present=False,
+                       lifecycle_state="task_start_reservation_refused", request_id=original,
+                       competition_id="id-" + original, cancel_state="not_attempted",
+                       task=None, receipt_present=False, candidate=None, candidate_ready=False,
+                       retry_blocked=True, start_reconciliation=dict(state="no_match", matching_task_ids=[]))
+        for key in refused:
+            self.assertFalse(c._refused({k: v for k, v in refused.items() if k != key}, "id-" + original, original))
+        seen = {"id-" + original: refused}
+        native.grabowski_agent_competition_status.side_effect = seen.__getitem__
+
+        def directory(identifier):
+            entry = Mock()
+            if identifier not in seen:
+                entry.lstat.side_effect = FileNotFoundError
+            return entry
+
+        def lost(**kwargs):
+            self.assertEqual(kwargs["request_id"], retry)
+            self.assertIs(kwargs["paid_execution_authorized"], False)
+            seen["id-" + retry] = dict(refused, competition_id="id-" + retry, request_id=retry)
+            raise TimeoutError
+
+        native._competition_dir.side_effect = directory
+        native.grabowski_agent_competition_start.side_effect = lost
+        guard = native.tasks.resources.require_bureau_competition_lease
+        guard.return_value = nullcontext()
+        validate = Mock(return_value=1)
+        generation = [{"expires_at_unix": 4102444800}]
+        with patch.dict(sys.modules, grabowski_agent_competition=native), \
+                patch.object(c, "_planner", return_value={"route_id": "codex"}) as plan, \
+                patch.object(c.subprocess, "run") as git:
+            git.return_value.stdout = change(b"tests/test_coordination.py")
+            for bad in (dict(lifecycle_state="task_start_outcome_unknown"), dict(task={"task_id": "x"}),
+                        dict(request_id="other"), dict(competition_id="other"), dict(receipt_present=True),
+                        dict(start_reconciliation=dict(state="no_match", matching_task_ids=["x"]))):
+                with patch.dict(refused, bad):
+                    self.assertEqual(c._plan(target(), Path.cwd(), validate, generation)["action"], "reconcile")
+            plan.assert_not_called()
+            self.assertEqual(c._plan(target(), Path.cwd(), validate, [{"expires_at_unix": 1}])["action"], "WAIT")
+            guard.assert_not_called()
+            for _ in range(3):
+                self.assertEqual(c._plan(target(), Path.cwd(), validate, generation)["action"], "reconcile")
+            guard.assert_called_once()
+            self.assertEqual(guard.call_args.args[0], generation[0])
+            native.grabowski_agent_competition_start.assert_called_once()
+            self.assertEqual(plan.call_count, 2)
+            # If this wake sees the refusal itself, wait for a fresh wake.
+            seen.clear()
+
+            def reject(**kwargs):
+                seen["id-" + original] = refused
+                raise PermissionError("generation changed")
+
+            native.grabowski_agent_competition_start.side_effect = reject
+            self.assertEqual(c._plan(target(), Path.cwd(), validate, generation)["action"], "WAIT")
+            self.assertEqual(native.grabowski_agent_competition_start.call_count, 2)
 
     def test_planner_refuses_unguarded_operator(self):
         native = Mock()
@@ -295,8 +362,11 @@ class Coordination(unittest.TestCase):
         state.update(status="blocked", errors=errors)
         item.update(classification="material_reject", verdict="REJECT_THIS_REVISION", material_findings=2)
         self.assertEqual(c._review_state(state), "rework")
+        self.assertEqual(c._review_state(dict(settled(), skipped_prelaunch_stub_count=1)),
+                         "operator_acceptance_required")
+        self.assertEqual(c._review_state(dict(state, skipped_prelaunch_stub_count=1)), "rework")
         for extra in (dict(errors=[]), dict(errors=errors + ["unreadable"]), dict(status="settled"),
-                      dict(skipped_prelaunch_stub_count=1), dict(attempts=[item, item], attempt_count=2)):
+                      dict(skipped_prelaunch_stub_count=-1), dict(attempts=[item, item], attempt_count=2)):
             self.assertEqual(c._review_state(dict(state, **extra)), "reconcile")
         for key in item:
             with patch.dict(item, {key: ["invalid"]}):

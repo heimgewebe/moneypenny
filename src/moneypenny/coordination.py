@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 
-from .review import ReviewUnavailable, Revision, _same_checkout, _free, _launch_window, _require_operator_release, _workspace, first_review, observe
+from .review import AssignmentChanged, ReviewUnavailable, Revision, _same_checkout, _free, _launch_window, _require_operator_release, _workspace, first_review, observe
 
 
 def _identity(revision):
@@ -122,8 +122,10 @@ def _planner(path):
     return None
 
 
-def _decision(status, revision, path, identifier, manifest, admission=None):
+def _decision(status, revision, path, identifier, manifest, admission=None, *, successor=False):
     request, _, digest = _identity(revision)
+    if successor:
+        request += "-r1"
     budget = status["budget_contract"]
     if not (status["competition_id"] == identifier and status["request_id"] == request
             and status["task_sha256"] == digest and status["repository"] == str(path)
@@ -172,10 +174,26 @@ def _admission_summary(contract):
     return "Penny admitted planner contract SHA256 " + hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _plan(revision, path, validate, generation):
+def _refused(status, identifier, request):
+    # The operator binds this outcome to the exact exception before the
+    # first reservation. A missing manifest or an empty search alone proves nothing.
+    return (isinstance(status, dict) and status.get("schema_version") == 2
+            and status.get("competition_id") == identifier and status.get("request_id") == request
+            and status.get("phase") == "start_reconciliation"
+            and status.get("lifecycle_state") == "task_start_reservation_refused"
+            and status.get("start_reconciliation") == {"state": "no_match", "matching_task_ids": []}
+            and status.get("manifest_present") is False and status.get("receipt_present") is False
+            and status.get("task", False) is None and status.get("candidate", False) is None
+            and status.get("candidate_ready") is False and status.get("cancel_state") == "not_attempted"
+            and status.get("retry_blocked") is True)
+
+
+def _plan(revision, path, validate, generation, *, successor=False):
     import grabowski_agent_competition as native
 
     request, prompt, digest = _identity(revision)
+    if successor:
+        request += "-r1"
     identifier = native._competition_id("codex", "contrast", digest, request)
     directory = native._competition_dir(identifier)
     admission = None
@@ -226,10 +244,25 @@ def _plan(revision, path, validate, generation):
                     allowed_paths=paths, context_paths=paths, timeout_seconds=600,
                     max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
         except Exception as exc:
+            if not successor:
+                try:
+                    status = native.grabowski_agent_competition_status(identifier)
+                except Exception:
+                    status = None
+                if _refused(status, identifier, request):
+                    return {"action": "WAIT", "planner": identifier, "reason": "initial reservation refused"}
             return {"action": "reconcile", "planner": identifier, "error": type(exc).__name__}
     deadline = time.monotonic() + 610
     while True:
-        status = native.grabowski_agent_competition_status(identifier)
+        try:
+            status = native.grabowski_agent_competition_status(identifier)
+        except Exception as exc:
+            return {"action": "reconcile", "planner": identifier, "error": type(exc).__name__}
+        if not successor and admission is None and _refused(status, identifier, request):
+            # One distinct successor, shared across wakes. Never replay a
+            # blocked request. Existing successor receipts precede capacity checks.
+            validate()
+            return _plan(revision, path, validate, generation, successor=True)
         if (not isinstance(status, dict) or status.get("manifest_present") is not True
                 or type(status.get("candidate_ready")) is not bool
                 or not isinstance(status.get("task"), dict)
@@ -245,7 +278,8 @@ def _plan(revision, path, validate, generation):
                 if (packet["packet_sha256"] != manifest["packet_sha256"]
                         or packet["primary_summary"] != _admission_summary(manifest["route_contract"])):
                     return {"action": "reconcile", "planner": identifier, "reason": "unverified planner admission"}
-                return _decision(status, revision, path, identifier, manifest, admission)
+                return _decision(status, revision, path, identifier, manifest, admission,
+                                 successor=successor)
             except (KeyError, TypeError, ValueError, AttributeError, OSError):
                 return {"action": "reconcile", "planner": identifier, "reason": "invalid planner receipt"}
         time.sleep(8)
@@ -259,7 +293,8 @@ def _review_state(scan):
             or not all(isinstance(item, dict) for item in scan["attempts"])):
         return "reconcile"
     if (type(scan.get("skipped_prelaunch_stub_count")) is not int
-            or scan["skipped_prelaunch_stub_count"] != 0):
+            or scan["skipped_prelaunch_stub_count"] < 0
+            or (scan["attempt_count"] == 0 and scan["skipped_prelaunch_stub_count"])):
         return "reconcile"
     if scan["attempt_count"] == 0:
         return "new" if scan.get("status") == "not_applicable" and not scan["errors"] else "reconcile"
@@ -314,7 +349,7 @@ def coordinate(revision: Revision):
         _require_operator_release()
         if (_workspace(revision) != (path, generation, size)
                 or not _same_checkout(current_binding(path, revision.base), head, fingerprint)):
-            raise ValueError("assignment changed")
+            raise AssignmentChanged("assignment changed")
         return size
 
     patch = _patch(path, revision)

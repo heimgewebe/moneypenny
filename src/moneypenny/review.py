@@ -103,6 +103,10 @@ def _same_checkout(binding, head, fingerprint):
     return dirty is False and observed == head and digest == fingerprint
 
 
+class AssignmentChanged(ValueError):
+    """The next wake must take a fresh snapshot before acting."""
+
+
 class ReviewUnavailable(ValueError):
     """No eligible independent subscription slot before submission."""
 
@@ -117,7 +121,7 @@ def _automatic(catalog, plan, author, resolve, selected=None):
             and plan["automatic_execution_authorized"] is True
             and plan["external_review_selection_allowed"] is True
             and plan["review_status"] == "recommended" and len(plan["reviewers"]) == 1):
-        raise ValueError("no current single-review recommendation")
+        raise ReviewUnavailable("no current single-review recommendation")
     for item in [*plan["reviewers"], *plan["review_fallbacks"]]:
         if selected is not None and item["route"] != selected:
             continue
@@ -230,7 +234,17 @@ if assignment is not None:
         sys.exit(0)
     # The operator compares this exact snapshot inside first-order publication.
     binding["expected_bureau_lease"] = generation[0]
-job = grabowski_job_start(**request)
+try:
+    job = grabowski_job_start(**request)
+except (PermissionError, RuntimeError) as exc:
+    import grabowski_operator_core as operator
+    import grabowski_resources
+    # Only the operator's two definitive pre-launch outcomes release capacity.
+    # An untyped error or a lost subprocess reply is still ambiguous.
+    if type(exc) not in (getattr(operator, "JobNotStarted", None),
+                         getattr(grabowski_resources, "BureauLeaseChanged", None)):
+        raise
+    job = {"dispatch_outcome": "not_started", "unit": None}
 print(json.dumps({key: job[key] for key in ('dispatch_outcome', 'unit') if key in job}))
 """
     request.setdefault("_assignment", None)
@@ -387,7 +401,7 @@ def _require_operator_release():
 def _bound_workspace(revision, expected):
     live = _workspace(revision)
     if expected is not None and live != expected:
-        raise ValueError("review assignment changed since wake")
+        raise AssignmentChanged("review assignment changed since wake")
     return live
 
 
@@ -428,10 +442,11 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
     registration = {}
 
     def preflight():
-        if (_workspace(revision, registration=registration) != (path, generation, files)
-                or _select(author, qualify, files, route) != (route, prefix, account, pools)
+        if _workspace(revision, registration=registration) != (path, generation, files):
+            raise AssignmentChanged("assignment changed during review admission")
+        if (_select(author, qualify, files, route) != (route, prefix, account, pools)
                 or not _read_only(prefix)):
-            raise ValueError("assignment or reviewer changed")
+            raise ValueError("reviewer changed")
         if prefix[0] == "claude":
             if not account or claude_review_cost_defect(command, str(path)) or claude_account_binding() != account:
                 raise ValueError("Claude subscription changed")

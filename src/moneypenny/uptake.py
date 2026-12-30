@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlencode
 
 from .coordination import coordinate
-from .review import Revision, _require_operator_release
+from .review import AssignmentChanged, Revision, _require_operator_release
 
 
 _REPO = "heimgewebe/moneypenny"
@@ -63,8 +63,10 @@ class OpenAIWork:
                 or not all(type(row.get(k)) is int for k in
                            ("acquired_at_unix", "updated_at_unix", "expires_at_unix"))
                 or not 0 < row["acquired_at_unix"] <= row["updated_at_unix"]
-                <= time.time() < row["expires_at_unix"]):
-            raise ValueError("incomplete or expired lease generation")
+                < row["expires_at_unix"]):
+            raise ValueError("incomplete lease generation")
+        if not row["updated_at_unix"] <= time.time() < row["expires_at_unix"]:
+            raise AssignmentChanged("lease outside its validity window")
         return [row.copy()]
 
     def owns(self, account):
@@ -122,7 +124,7 @@ def _local(work, branch):
 
     def git(*args):
         return subprocess.run(
-            ["/run/current-system/sw/bin/git", "--no-replace-objects", "-C", str(path), *args],
+            ["/run/current-system/sw/bin/git", "--no-replace-objects", "--no-optional-locks", "-C", str(path), *args],
             text=True, capture_output=True, check=True, timeout=10).stdout.strip()
 
     if git("symbolic-ref", "HEAD") != "refs/heads/" + branch:
@@ -166,7 +168,7 @@ def _delegated(work, revision, branch, generation):
         def checkout(self, status, pull):
             if (work.assignment(status) != branch or work.generation(status) != generation
                     or not work.owns(pull["user"]["id"])):
-                raise ValueError("delegation changed during coordination")
+                raise AssignmentChanged("delegation changed during coordination")
             return super().checkout(status, pull)
 
     return DelegatedRevision(**vars(revision))
@@ -175,6 +177,13 @@ def _delegated(work, revision, branch, generation):
 def uptake(work: OpenAIWork):
     """Use the existing claim. Never refresh an idle owner's heartbeat."""
     _require_operator_release()
+    try:
+        return _interactive(work)
+    except AssignmentChanged as exc:
+        return {"action": "WAIT", "reason": str(exc)}
+
+
+def _interactive(work):
     before = _status(work.run)
     branch = work.assignment(before)
     if branch is None:
@@ -195,7 +204,7 @@ def uptake(work: OpenAIWork):
         return {"action": "WAIT", "reason": "no matching published revision"}
     after = _status(work.run)
     if work.assignment(after) != branch or generation != work.generation(after):
-        raise ValueError("assignment changed during discovery")
+        raise AssignmentChanged("assignment changed during discovery")
     # coordinate performs the full exact PR, lease, journal and model
     # admission checks. A stale or concurrent wake has no alternate path.
     return coordinate(_delegated(work, revision, branch, generation))
