@@ -150,13 +150,20 @@ def _plan(revision, path, validate):
         if route is None:
             return {"action": "WAIT", "reason": "planner unavailable"}
         raw = subprocess.run(
-            ["/run/current-system/sw/bin/git", "diff", "--no-renames", "--name-only", "--diff-filter=d", "-z",
+            ["/run/current-system/sw/bin/git", "diff", "--no-renames", "--raw", "--abbrev=40", "-z",
              revision.base, revision.head, "--"], cwd=path, check=True,
             timeout=10, capture_output=True).stdout
-        paths = raw.decode().strip("\0").split("\0")
-        if not paths[0] or len(paths) != validate() or len(paths) > 20 or not all(re.fullmatch(
-                r"(src/moneypenny|tests)/[a-zA-Z0-9_]+\.py", p) for p in paths):
+        # Inspect both sides with rename detection disabled. Never silently
+        # drop a deletion, symlink, submodule or type change from context.
+        fields = raw.removesuffix(b"\0").split(b"\0")
+        paths = fields[1::2]
+        if (not raw.endswith(b"\0") or len(fields) % 2 or not 1 <= len(paths) <= 20
+                or len(paths) != validate() or not all(re.fullmatch(
+                    rb":(?:000000|100644) 100644 [a-f0-9]{40} [a-f0-9]{40} [AM]", meta)
+                    for meta in fields[::2]) or not all(re.fullmatch(
+                    rb"(src/moneypenny|tests)/[a-zA-Z0-9_]+\.py", p) for p in paths)):
             return {"action": "operator_scope_required", "reason": "use guarded first_review separately"}
+        paths = [p.decode("ascii") for p in paths]
         if "src/moneypenny/review.py" not in paths:
             paths.append("src/moneypenny/review.py")
         try:

@@ -7,6 +7,10 @@ from unittest.mock import Mock, patch
 from moneypenny import coordination as c
 
 
+def change(path, status=b"M", mode=b"100644"):
+    return b":100644 " + mode + b" " + b"a" * 40 + b" " + b"b" * 40 + b" " + status + b"\0" + path + b"\0"
+
+
 def target():
     return c.Revision("run", "task", "c" * 64, "heimgewebe/moneypenny", 9, "a" * 40, "b" * 40)
 
@@ -90,7 +94,7 @@ class Coordination(unittest.TestCase):
         native.grabowski_agent_competition_status.return_value = {"manifest_present": False}
         with patch.dict(sys.modules, grabowski_agent_competition=native), \
                 patch.object(c, "_planner", return_value="codex") as plan, patch.object(c.subprocess, "run") as git:
-            git.return_value.stdout = b"tests/test_coordination.py\0"
+            git.return_value.stdout = change(b"tests/test_coordination.py")
             for _ in range(2):
                 self.assertEqual(c._plan(target(), Path.cwd(), Mock(return_value=1))["action"], "reconcile")
             plan.assert_called_once()
@@ -101,9 +105,11 @@ class Coordination(unittest.TestCase):
         native._competition_dir.return_value.lstat.side_effect = FileNotFoundError
         with patch.dict(sys.modules, grabowski_agent_competition=native), \
                 patch.object(c, "_planner", return_value="codex"), patch.object(c.subprocess, "run") as git:
-            for names in (b"docs/a.md\0", b"", b"tests/x.py\0"):
+            rename = change(b"docs/a.md", b"D", b"000000") + change(b"tests/x.py", b"A")
+            for names, count in [(change(b"docs/a.md"), 1), (b"", 1), (change(b"tests/x.py"), 2),
+                                 (rename, 1), (rename, 2), (change(b"tests/x.py", mode=b"120000"), 1)]:
                 git.return_value.stdout = names
-                result = c._plan(target(), Path.cwd(), Mock(return_value=2))
+                result = c._plan(target(), Path.cwd(), Mock(return_value=count))
                 self.assertEqual(result["action"], "operator_scope_required")
             native.grabowski_agent_competition_start.assert_not_called()
 
