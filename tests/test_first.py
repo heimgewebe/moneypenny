@@ -16,6 +16,7 @@ key = rid + ":dispatch-1"
 class FirstPickup(TestCase):
     def setUp(self):
         n = self.n = Mock()
+        n.audit_argv.return_value = ["/nix/store/example/bin/tool"]
         n.observe.return_value = obs
         self.cfg = dict(mode=SYSTEM, policy="autonomous", preferred_host="heim-pc",
                         argv=["/nix/store/example/bin/tool"], runtime_seconds=180,
@@ -35,6 +36,35 @@ class FirstPickup(TestCase):
         n.dispatch_run.return_value = "native-id"
         n.store.run.return_value = dict(self.run, external_system=SYSTEM, external_id="native-id")
 
+    def test_service_grant_enters_exact_cycle_without_ambient_claim(self):
+        import os
+        from pathlib import Path
+        from moneypenny import uptake as service
+        work = Mock(task="INTERACTIVE")
+        unit = "moneypenny-uptake.service"
+        directory = "/run/user/" + str(os.getuid()) + "/credentials/" + unit
+        info = Mock(st_uid=os.getuid(), st_mode=0o100400, st_size=73)
+        good = "TASK 2 " + approval.digest + " 1"
+        with patch.object(service, "_require_operator_release"), patch("moneypenny.native.Native", return_value=self.n), \
+                patch.dict(os.environ, CREDENTIALS_DIRECTORY=directory), \
+                patch.object(Path, "resolve", return_value=Path(directory)), \
+                patch.object(Path, "lstat", return_value=info), patch.object(Path, "read_text") as read:
+            group = "0::/user.slice/app.slice/" + unit
+            read.side_effect = ["0::/foreign.service"]
+            with self.assertRaises(ValueError):
+                service.uptake(work)
+            for value in (good + " extra", good.replace(" 2 ", " 0 "), good.replace("TASK", work.task)):
+                read.side_effect = [group, value]
+                with self.assertRaises(ValueError):
+                    service.uptake(work)
+            self.n.pickup.assert_not_called()
+            read.side_effect = [group, good, group, good]
+            self.assertEqual(service.uptake(work)["action"], "BOUND")
+            self.n.observe.return_value = replace(obs, active_run_id=rid)
+            self.run.update(external_state="dispatching", external_system=SYSTEM)
+            self.assertEqual(service.uptake(work)["action"], "BOUND")
+            self.n.pickup.assert_called_once()
+
     def test_exact_claim_and_receipt(self):
         self.assertEqual(first(self.n, approval)["executor"], "native-id")
         request = self.n.pickup.call_args.args[0]
@@ -52,6 +82,14 @@ class FirstPickup(TestCase):
             with patch.dict(self.cfg, {key: "extra"}):
                 self.assertEqual(first(self.n, approval)["action"], "WAIT")
         self.n.pickup.assert_not_called()
+
+    def test_other_store_commands_denied_before_claim(self):
+        for argv in (["/nix/store/example/bin/sh", "-c", "true"],
+                     [*self.cfg["argv"], "--extra"], ["/nix/store/example/bin/codex"]):
+            with patch.dict(self.cfg, argv=argv):
+                self.assertEqual(first(self.n, approval)["action"], "WAIT")
+        self.n.pickup.assert_not_called()
+        self.n.contract.assert_not_called()
 
     def test_worker_is_scoped(self):
         self.assertNotEqual(WORKER, "grabowski-primary")
@@ -148,6 +186,7 @@ class FirstPickup(TestCase):
 
     def test_guarded_dispatch_binds_receipt_and_revalidates_prepared_lease(self):
         native = Native.__new__(Native)
+        native.audit_argv = Mock(return_value=self.cfg["argv"])
         native.reg, native.v2, native._runtime = Mock(), Mock(), Mock()
         native._store, native.p, native.adapter, native.adapter_module = Mock(), Mock(), Mock(), Mock()
         native.registry, native.db, native.reader = Mock(), Mock(), Mock()
@@ -170,6 +209,9 @@ class FirstPickup(TestCase):
                         kwargs["validate_prepared"]()
                 else:
                     kwargs["validate_prepared"]()
+        native.audit_argv.return_value = ["other"]
+        with self.assertRaisesRegex(ValueError, "audit program changed"):
+            kwargs["validate_prepared"]()
         native.adapter.recover.return_value = "other"
         with self.assertRaises(ValueError):
             kwargs["verify_receipt"]("native-id", self.handoff)
@@ -194,6 +236,7 @@ class FirstPickup(TestCase):
 
     def test_survey_isolates_bad_rows(self):
         native = Native.__new__(Native)
+        native.audit_argv = Mock(return_value=self.cfg["argv"])
         native.client, native.reader = Mock(), Mock()
         native.client.full.return_value = dict(result=[
             dict(task_id=t, effective_state="ready") for t in "ABCDE"])
@@ -235,7 +278,9 @@ class FirstPickup(TestCase):
             git("init", "-q")
             git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                 "commit", "--allow-empty", "-qm", "base")
-            cfg = dict(argv=[sys.executable, "-I", "-B", "--version"], runtime_seconds=180)
+            cfg = dict(argv=native.audit_argv(), runtime_seconds=180)
+            with self.assertRaises(ValueError):
+                native.preflight(dict(cfg, argv=[sys.executable, "-I", "-B", "--version"]), True)
             native.preflight(cfg, True)
             git("worktree", "add", "--detach", str(tree), "HEAD")
             handoff = dict(cfg, cwd=str(tree))

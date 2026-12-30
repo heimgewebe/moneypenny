@@ -44,6 +44,12 @@ def pool_resources():
 
 
 class ReviewTest(unittest.TestCase):
+    def test_checkout_cleanliness_must_be_boolean(self):
+        from moneypenny.review import _same_checkout
+        self.assertTrue(_same_checkout(("head", "digest", False), "head", "digest"))
+        for dirty in (0, 0.0, True, None, "", "false"):
+            self.assertFalse(_same_checkout(("head", "digest", dirty), "head", "digest"))
+
     def setUp(self):
         self.target = Revision("run", "task", "a" * 64, "heimgewebe/example", 7, "1" * 40, "2" * 40)
         self.binding = dict(kind="grabowski_decision_bound_review", schema_version=1,

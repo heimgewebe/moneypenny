@@ -98,6 +98,11 @@ def _reviewer(catalog, author, qualification):
 _PROVIDERS = {"claude": "anthropic", "codex": "openai"}
 
 
+def _same_checkout(binding, head, fingerprint):
+    observed, digest, dirty = binding
+    return dirty is False and observed == head and digest == fingerprint
+
+
 class ReviewUnavailable(ValueError):
     """No eligible independent subscription slot before submission."""
 
@@ -440,7 +445,7 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
                 or tuple(p["pool_id"] for p in admission["quota_pools"]) != pools):
             raise ValueError("native review admission denied")
         _bound_workspace(revision, (path, generation, files))
-        if current_binding(path, revision.base) != (head, fingerprint, False):
+        if not _same_checkout(current_binding(path, revision.base), head, fingerprint):
             raise ValueError("review source changed during admission")
 
     def register(**request):

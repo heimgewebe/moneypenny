@@ -70,7 +70,7 @@ class Native:
                 execution = self.reader.task_spec(task)["spec"]["execution"]
                 if not isinstance(execution, dict):
                     invalid += 1
-                elif _local(execution):
+                elif _local(execution) and execution["argv"] == self.audit_argv():
                     candidates += 1
             except (KeyError, TypeError, ValueError):
                 invalid += 1
@@ -134,8 +134,23 @@ class Native:
             raise ValueError("executor import drift")
         return task.sha256, keys, sorted(set(task.capabilities) | {"grabowski"}), workspace
 
+    def audit_argv(self):
+        # The first supported operation fingerprints the active executor.
+        # Neither the executable, options nor input are chosen by a task.
+        tool = Path("/run/current-system/sw/bin/sha256sum").resolve(strict=True)
+        executable = tool.with_name("sha256sum")
+        release = Path("/nix/var/nix/profiles/grabowski-operator").resolve(strict=True)
+        module = Path(self.tasks.__file__).resolve(strict=True)
+        if (tool.parent.parent.parent != Path("/nix/store") or tool.name not in ("coreutils", "sha256sum")
+                or executable.resolve(strict=True) != tool or release.parent != Path("/nix/store")
+                or not module.is_relative_to(release) or module.name != "grabowski_tasks.py"
+                or not module.is_file()):
+            raise ValueError("unverified local audit program")
+        return [str(executable), "--", str(module)]
+
     def preflight(self, cfg, workspace):
-        if (self.tasks._validate_command(cfg["argv"]) != cfg["argv"]
+        if (cfg["argv"] != self.audit_argv()
+                or self.tasks._validate_command(cfg["argv"]) != cfg["argv"]
                 or self.p.operator._job_runtime(cfg["runtime_seconds"]) != cfg["runtime_seconds"]
                 or not Path(cfg["argv"][0]).is_file() or not os.access(cfg["argv"][0], os.X_OK)
                 or Path(cfg["argv"][0]).resolve().is_relative_to("/nix/store") is False
@@ -223,6 +238,10 @@ class Native:
                     or self.v2.grabowski_handoff(self.reg, self.reader, rid) != handoff):
                 raise ValueError("assignment or frozen handoff changed")
             self.workspace(run)
+            # Never resume a prepared send on a different deployment. Receipt
+            # lookup for work already registered does not need new admission.
+            if handoff["argv"] != self.audit_argv():
+                raise ValueError("executor audit program changed")
             # A committed dispatching row is intentionally not an interactive
             # assignment. Grabowski verifies its original worker, heartbeat,
             # journal, execution identity and lease snapshots in this state.

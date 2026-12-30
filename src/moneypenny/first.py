@@ -129,6 +129,8 @@ def first(native, approval):
     spec = native.spec(approval, historical=bool(rid))
     if not _local(spec["execution"]):
         return {"action": "WAIT", "reason": "unsupported execution contract"}
+    if not rid and spec["execution"]["argv"] != native.audit_argv():
+        return {"action": "WAIT", "reason": "not the installed local executor audit"}
     digest, keys, capabilities, workspace = native.contract(spec)
     if not rid:
         if type(obs.next_claim_attempt) is not int or obs.next_claim_attempt != approval.attempt:

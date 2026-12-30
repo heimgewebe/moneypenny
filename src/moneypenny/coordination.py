@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 
-from .review import ReviewUnavailable, Revision, _free, _launch_window, _require_operator_release, _workspace, first_review, observe
+from .review import ReviewUnavailable, Revision, _same_checkout, _free, _launch_window, _require_operator_release, _workspace, first_review, observe
 
 
 def _identity(revision):
@@ -313,7 +313,7 @@ def coordinate(revision: Revision):
     def validate():
         _require_operator_release()
         if (_workspace(revision) != (path, generation, size)
-                or current_binding(path, revision.base) != (head, fingerprint, False)):
+                or not _same_checkout(current_binding(path, revision.base), head, fingerprint)):
             raise ValueError("assignment changed")
         return size
 
