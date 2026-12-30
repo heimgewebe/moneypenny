@@ -18,7 +18,10 @@ def status():
                worker_id="grabowski-primary", state="assigned", attempt=1,
                workspace_path=str(Path.home() / "repos/.bureau-worktrees" / work.run),
                workspace_branch=branch)
-    lease = dict(status="active-bound", binding={"lease_snapshots": [{"epoch": 1}]})
+    row = dict(resource_key="repo:" + str(Path.home() / "repos/moneypenny"),
+               owner_id="bureau-run:" + work.run, metadata_sha256="e" * 64,
+               acquired_at_unix=1, updated_at_unix=1, expires_at_unix=4102444800)
+    lease = dict(status="active-bound", binding={"lease_snapshots": [row]})
     return dict(run_id=work.run, coordination=dict(run=run, status="coordinated", lease=lease),
                 execution_binding=dict(actively_bound=True, external_binding={"present": False}))
 
@@ -44,6 +47,18 @@ class TestUptake(unittest.TestCase):
                 s["execution_binding"][field] = False
             self.assertIsNone(work.assignment(s))
 
+    @patch.object(u, "_require_operator_release")
+    @patch.object(u, "_status")
+    @patch.object(u, "coordinate")
+    def test_null_generation_must_never_disable_coordination_guard(self, send, read, check):
+        for rows in (None, [], [None], [{}], [{"epoch": 1}], [{}, {}]):
+            s = status()
+            s["coordination"]["lease"]["binding"]["lease_snapshots"] = rows
+            read.return_value = s
+            with self.assertRaises(ValueError):
+                u.uptake(work)
+        send.assert_not_called()
+
     def test_pr(self):
         for rows in ([pr, pr], [dict(pr, user={"id": 17})],
                      [dict(pr, head=dict(pr["head"], repo={"full_name": "fork/penny"}))]):
@@ -63,9 +78,9 @@ class TestUptake(unittest.TestCase):
         api.side_effect = [{"id": 42}, [pr]]
         u.uptake(work)
         send.assert_called_once_with(work.select([pr], branch, head, base),
-                                     expected_generation=[{"epoch": 1}])
+                                     expected_generation=work.generation(before))
         send.reset_mock()
-        after["coordination"]["lease"]["binding"]["lease_snapshots"][0]["epoch"] = 2
+        after["coordination"]["lease"]["binding"]["lease_snapshots"][0]["updated_at_unix"] = 2
         read.side_effect = [before, after]
         api.side_effect = [{"id": 42}, [pr]]
         with self.assertRaises(ValueError):

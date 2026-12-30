@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 from urllib.parse import urlencode
 
 from .coordination import coordinate
@@ -49,6 +50,21 @@ class OpenAIWork:
                 or Path(run["workspace_path"]) != Path.home() / "repos/.bureau-worktrees" / self.run):
             raise ValueError("workspace changed")
         return branch
+
+    def generation(self, status):
+        rows = status["coordination"]["lease"]["binding"]["lease_snapshots"]
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise ValueError("one positive lease snapshot required")
+        row = rows[0]
+        if (row.get("owner_id") != "bureau-run:" + self.run
+                or row.get("resource_key") != "repo:" + str(Path.home() / "repos/moneypenny")
+                or not re.fullmatch("[a-f0-9]{64}", row.get("metadata_sha256") or "")
+                or not all(type(row.get(k)) is int for k in
+                           ("acquired_at_unix", "updated_at_unix", "expires_at_unix"))
+                or not 0 < row["acquired_at_unix"] <= row["updated_at_unix"]
+                <= time.time() < row["expires_at_unix"] - 30):
+            raise ValueError("incomplete or expired lease generation")
+        return [row.copy()]
 
     def select(self, rows, branch, head, base):
         if not isinstance(rows, list) or len(rows) > 1:
@@ -118,6 +134,7 @@ def uptake(work: OpenAIWork):
     branch = work.assignment(before)
     if branch is None:
         return {"action": "WAIT", "reason": "no active assignment"}
+    generation = work.generation(before)
     local = _local(work, branch)
     if not local:
         return {"action": "WAIT", "reason": "no delegated change"}
@@ -129,10 +146,8 @@ def uptake(work: OpenAIWork):
     if revision is None:
         return {"action": "WAIT", "reason": "no matching published revision"}
     after = _status(work.run)
-    if (work.assignment(after) != branch or
-            before["coordination"]["lease"]["binding"]["lease_snapshots"] !=
-            after["coordination"]["lease"]["binding"]["lease_snapshots"]):
+    if work.assignment(after) != branch or generation != work.generation(after):
         raise ValueError("assignment changed during discovery")
     # coordinate performs the full exact PR, lease, journal and model
     # admission checks. A stale or concurrent wake has no alternate path.
-    return coordinate(revision, expected_generation=after["coordination"]["lease"]["binding"]["lease_snapshots"])
+    return coordinate(revision, expected_generation=generation)
