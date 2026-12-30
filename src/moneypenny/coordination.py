@@ -128,9 +128,11 @@ def _decision(status, revision, path, identifier):
             or evidence["quota_pools"] != ["openai-agentic"]
             or not re.fullmatch("[a-f0-9]{64}", candidate["receipt_sha256"])):
         raise ValueError("unverified advice")
-    word = candidate["approach_summary"].split(maxsplit=1)
-    action = word[0].rstrip(":.,") if word else ""
-    return {"action": action if action in ("REVIEW", "REWORK") else "WAIT",
+    # Unknown formatting is a visible handoff, never a permanent inferred
+    # WAIT. The operator can always request the same guarded first_review.
+    token = candidate["approach_summary"].split(maxsplit=1)
+    action = token[0].strip("*_\x60:.,").upper() if token else ""
+    return {"action": action if action in ("REVIEW", "REWORK", "WAIT") else "reconcile",
             "planner": identifier, "task": status["task"]["task_id"],
             "receipt": candidate["receipt_sha256"], "model": evidence["model"]}
 
@@ -147,15 +149,14 @@ def _plan(revision, path, validate):
         route = _planner(path)
         if route is None:
             return {"action": "WAIT", "reason": "planner unavailable"}
-        validate()
         raw = subprocess.run(
-            ["/run/current-system/sw/bin/git", "diff", "--no-renames", "--name-only", "-z",
+            ["/run/current-system/sw/bin/git", "diff", "--no-renames", "--name-only", "--diff-filter=d", "-z",
              revision.base, revision.head, "--"], cwd=path, check=True,
             timeout=10, capture_output=True).stdout
         paths = raw.decode().strip("\0").split("\0")
-        if len(paths) > 20 or not all(re.fullmatch(
+        if not paths[0] or len(paths) != validate() or len(paths) > 20 or not all(re.fullmatch(
                 r"(src/moneypenny|tests)/[a-zA-Z0-9_]+\.py", p) for p in paths):
-            return {"action": "WAIT", "reason": "unapproved context scope"}
+            return {"action": "operator_scope_required", "reason": "use guarded first_review separately"}
         if "src/moneypenny/review.py" not in paths:
             paths.append("src/moneypenny/review.py")
         try:
@@ -201,6 +202,15 @@ def _review_state(scan):
     return "reconcile"
 
 
+def _patch(path, revision):
+    # Captain registers the normalized PR patch, while the role launcher
+    # checks the exact workspace bytes. These are different identities.
+    from grabowski_agent_role import committed_diff
+    from grabowski_pr_diff import github_pr_diff_identity_sha256
+
+    return github_pr_diff_identity_sha256(committed_diff(path, revision.base, revision.head))
+
+
 def coordinate(revision: Revision):
     """Trusted local wake. The operator attests OpenAI authorship on entry."""
     _require_operator_release()
@@ -218,15 +228,17 @@ def coordinate(revision: Revision):
         if (_workspace(revision) != (path, generation, size)
                 or current_binding(path, revision.base) != (head, fingerprint, False)):
             raise ValueError("assignment changed")
+        return size
 
-    result = {"run": revision.run, "head": head, "diff": fingerprint}
-    scan = observe(revision, fingerprint)
+    patch = _patch(path, revision)
+    result = {"run": revision.run, "head": head, "diff": patch, "workspace_diff": fingerprint}
+    scan = observe(revision, patch)
     if _review_state(scan) == "new":
         plan = _plan(revision, path, validate)
         result["plan"] = plan
         # A concurrent review can finish during any planner outcome.
         validate()
-        scan = observe(revision, fingerprint)
+        scan = observe(revision, patch)
         if _review_state(scan) == "new":
             validate()
             if plan["action"] != "REVIEW":
@@ -235,7 +247,7 @@ def coordinate(revision: Revision):
                                     expected_workspace=(path, generation, size),
                                     expected_diff=fingerprint)
             result["dispatch"] = dispatch["action"]
-            scan = observe(revision, fingerprint)
+            scan = observe(revision, patch)
     validate()
     state = _review_state(scan)
     return dict(result, action="reconcile" if state == "new" else state,

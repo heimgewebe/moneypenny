@@ -71,7 +71,10 @@ class Coordination(unittest.TestCase):
                  expected_head=r.head, provider="codex", mode="contrast", authority="advisory_only",
                  automatic_apply=False, budget_contract=budget, candidate_ready=True, receipt_present=True,
                  task=dict(task_id="t", state="completed", attempt=1), candidate=candidate)
-        self.assertEqual(c._decision(s, r, "/test", "one")["action"], "WAIT")
+        self.assertEqual(c._decision(s, r, "/test", "one")["action"], "reconcile")
+        for value in ("Review:", "**REVIEW**", "review"):
+            candidate["approach_summary"] = value
+            self.assertEqual(c._decision(s, r, "/test", "one")["action"], "REVIEW")
         candidate["approach_summary"] = "REVIEW for race conditions"
         self.assertEqual(c._decision(s, r, "/test", "one")["action"], "REVIEW")
         for obj, key, value in [(s, "request_id", "foreign"), (s, "expected_head", "0" * 40),
@@ -89,9 +92,20 @@ class Coordination(unittest.TestCase):
                 patch.object(c, "_planner", return_value="codex") as plan, patch.object(c.subprocess, "run") as git:
             git.return_value.stdout = b"tests/test_coordination.py\0"
             for _ in range(2):
-                self.assertEqual(c._plan(target(), Path.cwd(), Mock())["action"], "reconcile")
+                self.assertEqual(c._plan(target(), Path.cwd(), Mock(return_value=1))["action"], "reconcile")
             plan.assert_called_once()
             native.grabowski_agent_competition_start.assert_called_once()
+
+    def test_unsupported_and_deleted_files_need_operator_scope(self):
+        native = Mock()
+        native._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        with patch.dict(sys.modules, grabowski_agent_competition=native), \
+                patch.object(c, "_planner", return_value="codex"), patch.object(c.subprocess, "run") as git:
+            for names in (b"docs/a.md\0", b"", b"tests/x.py\0"):
+                git.return_value.stdout = names
+                result = c._plan(target(), Path.cwd(), Mock(return_value=2))
+                self.assertEqual(result["action"], "operator_scope_required")
+            native.grabowski_agent_competition_start.assert_not_called()
 
     def test_readback_before_every_invocation(self):
         r = target()
@@ -100,12 +114,14 @@ class Coordination(unittest.TestCase):
         workspace = (Path.cwd(), ["lease"], 2)
         with patch.dict(sys.modules, grabowski_agent_role=role), \
                 patch.object(c, "_require_operator_release"), patch.object(c, "_workspace", return_value=workspace) as ws, \
+                patch.object(c, "_patch", return_value="d" * 64), \
                 patch.object(c, "observe") as scan, patch.object(c, "_plan") as plan, \
                 patch.object(c, "first_review", return_value={"action": "reconcile"}) as review:
             plan.return_value = {"action": "REVIEW"}
             scan.side_effect = [fresh(), fresh(), settled(), settled(), fresh(), settled()]
             for _ in range(3):
                 self.assertEqual(c.coordinate(r)["action"], "operator_acceptance_required")
+            scan.assert_called_with(r, "d" * 64)
             review.assert_called_once_with(r, author="openai", wait=True,
                                            expected_workspace=workspace, expected_diff="c" * 64)
             self.assertEqual(plan.call_count, 2)
@@ -130,6 +146,7 @@ class Coordination(unittest.TestCase):
         with patch.dict(sys.modules, grabowski_agent_role=role), \
                 patch.object(c, "_require_operator_release"), \
                 patch.object(c, "_workspace", return_value=(Path.cwd(), ["lease"], 2)), \
+                patch.object(c, "_patch", return_value="d" * 64), \
                 patch.object(c, "observe") as scan, patch.object(c, "_plan") as plan, \
                 patch.object(c, "first_review") as review:
             for action in ("WAIT", "REWORK", "reconcile", "REVIEW"):
