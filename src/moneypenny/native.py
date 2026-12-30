@@ -171,19 +171,38 @@ class Native:
         self.workspace(run)
         self.preflight(handoff, False)
         status = self.p.grabowski_bureau_pickup_status(run["run_id"])
+        if status["execution_binding"]["actively_bound"] is not True:
+            raise ValueError("execution binding inactive")
+        self.verify()
+        return self._leases(run, handoff, status)
+
+    def check_prepared(self, run, handoff, generation):
+        status = self.p.grabowski_bureau_pickup_status(run["run_id"])
+        # Before the first acknowledgement the external ID must be absent.
+        # Grabowski verifies worker and heartbeat in prepared_task_leases.
+        current = status["coordination"]["run"]
+        if (current["run_id"] != run["run_id"] or current["state"] != "assigned"
+                or current["worker_id"] != WORKER or current["error"] is not None
+                or current["external_state"] != "dispatching" or current["external_id"] is not None
+                or current["external_system"] != "grabowski-task" or not current["reservations"]
+                or current["dispatch_request_id"] != handoff["request_id"]
+                or self._leases(run, handoff, status) != generation):
+            raise ValueError("prepared lease changed")
+
+    @staticmethod
+    def _leases(run, handoff, status):
         coord = status["coordination"]
         lease = coord["lease"]
         binding = lease["binding"]
         if (coord["status"] != "coordinated" or coord["blocking"] is not False
-                or status["execution_binding"]["actively_bound"] is not True
-                or lease["status"] != "active-bound" or not run["reservations"]
+                or lease["status"] != "active-bound" or not coord["run"]["reservations"]
                 or binding["owner_id"] != "bureau-run:" + run["run_id"]
                 or binding["task_id"] != run["task_id"] or binding["resource_keys"] != handoff["resource_keys"]
                 or not binding["lease_snapshots"]
                 or binding["lease_snapshots"] != coord["stored_lease_binding"]["lease_snapshots"]
                 or binding["min_expires_at_unix"] <= time.time() + handoff["runtime_seconds"] + 300):
             raise ValueError("executor lease not current")
-        self.verify()
+        return binding["lease_snapshots"]
 
     def check_receipt(self, external, handoff):
         expected = self.adapter_module._bureau_operation_identity(handoff)

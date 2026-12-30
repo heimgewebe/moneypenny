@@ -88,12 +88,15 @@ def _deliver(native, run, handoff):
         if (run["state"] != "assigned" or run["external_id"] is not None
                 or run["external_system"] is not None or run["error"] is not None):
             return result
-        native.ready(run, handoff)
+        generation = native.ready(run, handoff)
         # A lost prepare response or another winner exits before any send.
         native.store.prepare_dispatch(rid, SYSTEM, handoff=handoff)
         try:
             native.verify()
             native.workspace(run)
+            # Grabowski also fences prepared_task_leases at adoption.
+            # Enforce our stricter runtime margin on the original generation.
+            native.check_prepared(run, handoff, generation)
             sent = adapter.dispatch(handoff)
         except Exception as exc:
             # Even a timeout before the reply can mean a real invocation.

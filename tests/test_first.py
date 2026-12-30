@@ -137,17 +137,38 @@ class FirstPickup(TestCase):
         self.n.adapter.dispatch.assert_not_called()
         self.n.pickup.assert_not_called()
 
+    def test_revocation_after_prepare(self):
+        self.n.check_prepared.side_effect = ValueError
+        self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
+        self.n.check_prepared.assert_called_once_with(self.run, self.handoff, self.n.ready.return_value)
+        self.n.adapter.dispatch.assert_not_called()
+        self.n.store.mark_dispatch_uncertain.assert_called_once()
+
     def test_short_lease(self):
         native = Native.__new__(Native)
         native.p = Mock()
         native.preflight = Mock()
+        native.verify = Mock()
         native.workspace = Mock()
         snapshots = [{"owner": "original"}]
         binding = dict(lease_snapshots=snapshots, owner_id="bureau-run:" + rid,
                        task_id="TASK", resource_keys=["service:one"], min_expires_at_unix=0)
         native.p.grabowski_bureau_pickup_status.return_value = dict(
             execution_binding={"actively_bound": True},
-            coordination=dict(status="coordinated", blocking=False, stored_lease_binding=binding,
+            coordination=dict(run=dict(self.run, reservations=[1]), status="coordinated", blocking=False, stored_lease_binding=binding,
                               lease=dict(status="active-bound", binding=binding)))
         with self.assertRaises(ValueError):
             native.ready(dict(self.run, reservations=[1]), self.handoff)
+
+        current = dict(self.run, reservations=[1], external_state="dispatching", external_system=SYSTEM)
+        status = native.p.grabowski_bureau_pickup_status.return_value
+        status["coordination"]["run"] = current
+        status["execution_binding"]["actively_bound"] = False
+        with patch("moneypenny.native.time.time", return_value=100):
+            binding["min_expires_at_unix"] = 580
+            with self.assertRaises(ValueError):
+                native.check_prepared(self.run, self.handoff, snapshots)
+            binding["min_expires_at_unix"] += 1
+            with self.assertRaises(ValueError):
+                native.check_prepared(self.run, self.handoff, [{"owner": "new"}])
+            native.check_prepared(self.run, self.handoff, snapshots)
