@@ -157,7 +157,7 @@ class ReviewTest(unittest.TestCase):
         modules = dict(grabowski_agent_role=role, grabowski_coding_agent_router=router,
                        grabowski_coding_agent_router_cli=cli, grabowski_decision_reviews=decision)
         with patch.dict("sys.modules", modules), patch.object(review, "_require_operator_release"), \
-                patch.object(review, "_workspace", return_value=(path, [], 5)), \
+                patch.object(review, "_workspace", return_value=(path, [{"expires_at_unix": 4102444800}], 5)), \
                 patch.object(review, "_select", return_value=selection), \
                 patch.object(review, "_reserved_review", reserve), patch.object(review, "_submit") as send:
             for defect, account in [("overage", "account"), (None, "other")]:
@@ -249,12 +249,18 @@ class ReviewTest(unittest.TestCase):
         import io
         import json
         import sys
-        from moneypenny.review import _bounded_start
+        from moneypenny.review import _bounded_start, _REVIEW_SECONDS, _launch_window
+
+        with patch("time.time", return_value=100):
+            self.assertEqual(_REVIEW_SECONDS, 120 + 900 + 90)
+            for expiry in (251, 1210, True, None):
+                self.assertFalse(_launch_window([{"expires_at_unix": expiry}], _REVIEW_SECONDS))
+            self.assertTrue(_launch_window([{"expires_at_unix": 1211}], _REVIEW_SECONDS))
 
         # Execute the actual child program with a controlled operator.
         pickup, core = Mock(), Mock()
         lease = dict(status="active-bound", binding=dict(
-            lease_snapshots=[{"generation": 1}], owner_id="bureau-run:run", min_expires_at_unix=251))
+            lease_snapshots=[{"generation": 1}], owner_id="bureau-run:run", min_expires_at_unix=1211))
         status = dict(coordination=dict(status="coordinated", blocking=False, lease=lease,
                                         run=dict(run_id="run", state="assigned")),
                       execution_binding=dict(actively_bound=True, external_binding=dict(present=False)))
@@ -262,7 +268,7 @@ class ReviewTest(unittest.TestCase):
         core.grabowski_job_start.return_value = dict(dispatch_outcome="started", unit="job")
         with patch("moneypenny.review.subprocess.run", side_effect=TimeoutError) as proc:
             with self.assertRaises(TimeoutError):
-                _bounded_start(_assignment=("run", [{"generation": 1}], 150))
+                _bounded_start(_assignment=("run", [{"generation": 1}], _REVIEW_SECONDS))
         code = proc.call_args.args[0][-1]
         release = Path(sys.executable).parent.parent
 
@@ -279,7 +285,7 @@ class ReviewTest(unittest.TestCase):
                     self.assertEqual(exc.code, 0)
             return json.loads(output.getvalue())["dispatch_outcome"]
 
-        for obj, change in [(lease["binding"], dict(min_expires_at_unix=250)),
+        for obj, change in [(lease["binding"], dict(min_expires_at_unix=1210)),
                             (lease["binding"], dict(lease_snapshots=[{"generation": 2}])),
                             (status["execution_binding"], dict(actively_bound=False))]:
             with patch.dict(obj, change):

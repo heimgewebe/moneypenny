@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 
-from .review import ReviewUnavailable, Revision, _free, _require_operator_release, _workspace, first_review, observe
+from .review import ReviewUnavailable, Revision, _free, _launch_window, _require_operator_release, _workspace, first_review, observe
 
 
 def _identity(revision):
@@ -115,17 +115,22 @@ def _decision(status, revision, path, identifier):
             and status["task_sha256"] == digest and status["repository"] == str(path)
             and status["expected_head"] == revision.head and status["provider"] == "codex"
             and status["mode"] == "contrast" and status["authority"] == "advisory_only"
-            and status["automatic_apply"] is False and budget["requested_max_usd"] == 0
+            and status["automatic_apply"] is False
+            and type(budget["requested_max_usd"]) in (int, float) and budget["requested_max_usd"] == 0
             and budget["paid_execution_authorized"] is False
             and budget["cost_basis"] == "catalog-zero-marginal-route"):
         raise ValueError("planner receipt mismatch")
     if not (status["candidate_ready"] is True and status["receipt_present"] is True
-            and status["task"]["state"] == "completed" and status["task"]["attempt"] == 1):
+            and status["task"]["state"] == "completed" and type(status["task"]["attempt"]) is int
+            and status["task"]["attempt"] == 1 and isinstance(status["task"]["task_id"], str)
+            and status["task"]["task_id"].strip()):
         return {"action": "reconcile", "planner": identifier}
     candidate = status["candidate"]
     evidence = candidate["route_evidence"]
     if (candidate["competition_id"] != identifier or candidate["patch_available"] is not False
             or evidence["quota_pools"] != ["openai-agentic"]
+            or not isinstance(evidence["model"], str) or not evidence["model"].strip()
+            or not isinstance(candidate["approach_summary"], str)
             or not re.fullmatch("[a-f0-9]{64}", candidate["receipt_sha256"])):
         raise ValueError("unverified advice")
     # Unknown formatting is a visible handoff, never a permanent inferred
@@ -137,7 +142,7 @@ def _decision(status, revision, path, identifier):
             "receipt": candidate["receipt_sha256"], "model": evidence["model"]}
 
 
-def _plan(revision, path, validate):
+def _plan(revision, path, validate, generation):
     import grabowski_agent_competition as native
 
     request, prompt, digest = _identity(revision)
@@ -169,6 +174,8 @@ def _plan(revision, path, validate):
                 return {"action": "operator_scope_required", "reason": "review context exceeds file limit"}
             paths.append("src/moneypenny/review.py")
         validate()
+        if not _launch_window(generation, 610 + 30):
+            return {"action": "WAIT", "reason": "assignment too short for a new plan"}
         try:
             # Only the included ChatGPT CLI. There is no metered API budget.
             native.grabowski_agent_competition_start(
@@ -265,7 +272,7 @@ def coordinate(revision: Revision):
     result = {"run": revision.run, "head": head, "diff": patch, "workspace_diff": fingerprint}
     scan = observe(revision, patch)
     if _review_state(scan) == "new":
-        plan = _plan(revision, path, validate)
+        plan = _plan(revision, path, validate, generation)
         result["plan"] = plan
         # A concurrent review can finish during any planner outcome.
         validate()

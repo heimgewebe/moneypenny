@@ -81,7 +81,9 @@ class Coordination(unittest.TestCase):
             self.assertEqual(c._decision(s, r, "/test", "one")["action"], "REVIEW")
         candidate["approach_summary"] = "REVIEW for race conditions"
         self.assertEqual(c._decision(s, r, "/test", "one")["action"], "REVIEW")
-        for obj, key, value in [(s, "request_id", "foreign"), (s, "expected_head", "0" * 40),
+        with patch.dict(s["task"], attempt=True):
+            self.assertEqual(c._decision(s, r, "/test", "one")["action"], "reconcile")
+        for obj, key, value in [(budget, "requested_max_usd", False), (s, "request_id", "foreign"), (s, "expected_head", "0" * 40),
                                 (budget, "paid_execution_authorized", True), (candidate, "patch_available", True)]:
             with patch.dict(obj, {key: value}), self.assertRaises(ValueError):
                 c._decision(s, r, "/test", "one")
@@ -96,9 +98,22 @@ class Coordination(unittest.TestCase):
                 patch.object(c, "_planner", return_value="codex") as plan, patch.object(c.subprocess, "run") as git:
             git.return_value.stdout = change(b"tests/test_coordination.py")
             for _ in range(2):
-                self.assertEqual(c._plan(target(), Path.cwd(), Mock(return_value=1))["action"], "reconcile")
+                self.assertEqual(c._plan(target(), Path.cwd(), Mock(return_value=1), [{"expires_at_unix": 4102444800}])["action"], "reconcile")
             plan.assert_called_once()
             native.grabowski_agent_competition_start.assert_called_once()
+
+    def test_short_lease_only_allows_readback(self):
+        native = Mock()
+        native._competition_dir.return_value.lstat.side_effect = [FileNotFoundError(), None]
+        native.grabowski_agent_competition_status.return_value = {"manifest_present": False}
+        with patch.dict(sys.modules, grabowski_agent_competition=native), \
+                patch.object(c, "_planner", return_value="codex"), patch.object(c.subprocess, "run") as git:
+            git.return_value.stdout = change(b"tests/test_coordination.py")
+            for action in ("WAIT", "reconcile"):
+                result = c._plan(target(), Path.cwd(), Mock(return_value=1), [{"expires_at_unix": 1}])
+                self.assertEqual(result["action"], action)
+            native.grabowski_agent_competition_start.assert_not_called()
+            native.grabowski_agent_competition_status.assert_called_once()
 
     def test_malformed_existing_plan_never_resubmitted(self):
         native = Mock()
@@ -107,7 +122,7 @@ class Coordination(unittest.TestCase):
             manifest_present=True, candidate_ready=True, task={"state": "completed"},
             candidate={"patch_available": True})
         with patch.dict(sys.modules, grabowski_agent_competition=native):
-            result = c._plan(target(), Path.cwd(), Mock())
+            result = c._plan(target(), Path.cwd(), Mock(), [])
         self.assertEqual(result["action"], "reconcile")
         native.grabowski_agent_competition_start.assert_not_called()
 
@@ -121,7 +136,7 @@ class Coordination(unittest.TestCase):
                                  (rename, 1), (rename, 2),
                                  (b"".join(change(f"tests/f{i}.py".encode()) for i in range(20)), 20), (change(b"tests/x.py", mode=b"120000"), 1)]:
                 git.return_value.stdout = names
-                result = c._plan(target(), Path.cwd(), Mock(return_value=count))
+                result = c._plan(target(), Path.cwd(), Mock(return_value=count), [])
                 self.assertEqual(result["action"], "operator_scope_required")
             native.grabowski_agent_competition_start.assert_not_called()
 

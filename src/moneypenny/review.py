@@ -169,6 +169,13 @@ def _read_only(prefix):
 _JOB_SECONDS = 900
 _START_SECONDS = 120
 _GRACE_SECONDS = 90
+_REVIEW_SECONDS = _START_SECONDS + _JOB_SECONDS + _GRACE_SECONDS
+
+
+def _launch_window(generation, seconds):
+    return (isinstance(generation, list) and len(generation) == 1
+            and isinstance(generation[0], dict) and type(generation[0].get("expires_at_unix")) is int
+            and generation[0]["expires_at_unix"] > time.time() + seconds)
 
 
 def _bounded_start(**request):
@@ -219,7 +226,7 @@ def _reserved_review(pools, run, preflight, submit, *, wait):
 
     owner = "review:" + uuid.uuid4().hex
     keys = ["service:coding-agent-pool:" + key for key in sorted(pools)]
-    required = _START_SECONDS + _JOB_SECONDS + _GRACE_SECONDS
+    required = _REVIEW_SECONDS
     lease = acquire_resources(owner, keys, purpose=f"Bound review for {run}", ttl_seconds=required + 120)
     expiry = lease["expires_at_unix"]
 
@@ -359,6 +366,8 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
     head, fingerprint, dirty = current_binding(path, revision.base)
     if dirty or head != revision.head or (expected_diff is not None and fingerprint != expected_diff):
         raise ValueError("review requires a clean exact checkout")
+    if not _launch_window(generation, _REVIEW_SECONDS):
+        raise ReviewUnavailable("assignment too short for a new review")
     route, prefix, account, pools = _select(author, qualify, files)
     prompt = ("Independently review this exact patch for correctness, authority, "
               "cost boundaries, concurrency and recovery. Report concrete introduced "
@@ -399,7 +408,7 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
             raise ValueError("review source changed during admission")
 
     def register(**request):
-        return _bounded_start(_assignment=(revision.run, generation, _START_SECONDS + 30), **request)
+        return _bounded_start(_assignment=(revision.run, generation, _REVIEW_SECONDS), **request)
 
     result = _reserved_review(pools, revision.run, preflight,
                               lambda: _submit(register, argv, path, binding), wait=wait)

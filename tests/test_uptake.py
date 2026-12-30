@@ -105,7 +105,9 @@ class TestUptake(unittest.TestCase):
         guarded = u._delegated(work, revision, branch, work.generation(s))
         self.assertEqual(vars(guarded), vars(revision))
         self.assertEqual(guarded.checkout(s, pr), "verified")
-        clock.return_value = 101
+        clock.return_value = 250
+        self.assertEqual(guarded.checkout(s, pr), "verified")
+        clock.return_value = 251
         with self.assertRaises(ValueError):
             guarded.checkout(s, pr)
         clock.return_value = 100
@@ -114,7 +116,7 @@ class TestUptake(unittest.TestCase):
         s["coordination"]["run"]["worker_id"] = "other"
         with self.assertRaises(ValueError):
             guarded.checkout(s, pr)
-        checkout.assert_called_once()
+        self.assertEqual(checkout.call_count, 2)
 
     def test_pr(self):
         for rows in ([pr, pr], [dict(pr, user={"id": 17})],
