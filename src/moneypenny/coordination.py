@@ -165,6 +165,13 @@ def _decision(status, revision, path, identifier, manifest, admission=None):
             "receipt": candidate["receipt_sha256"], "model": evidence["model"]}
 
 
+def _admission_summary(contract):
+    # Frozen by Grabowski in the request fingerprint and original packet.
+    # The identifier remains stable across changes of route and capacity.
+    raw = json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return "Penny admitted planner contract SHA256 " + hashlib.sha256(raw.encode()).hexdigest()
+
+
 def _plan(revision, path, validate, generation):
     import grabowski_agent_competition as native
 
@@ -215,6 +222,7 @@ def _plan(revision, path, validate, generation):
                 native.grabowski_agent_competition_start(
                     request_id=request, provider="codex", mode="contrast", route_id=admission["route_id"],
                     repository=str(path), expected_head=revision.head, task=prompt,
+                    primary_summary=_admission_summary(admission),
                     allowed_paths=paths, context_paths=paths, timeout_seconds=600,
                     max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
         except Exception as exc:
@@ -233,6 +241,10 @@ def _plan(revision, path, validate, generation):
                 if status["candidate_ready"] is not True:
                     return {"action": "reconcile", "planner": identifier}
                 manifest = native._validated_manifest(identifier)
+                packet = native._validated_packet(identifier)
+                if (packet["packet_sha256"] != manifest["packet_sha256"]
+                        or packet["primary_summary"] != _admission_summary(manifest["route_contract"])):
+                    return {"action": "reconcile", "planner": identifier, "reason": "unverified planner admission"}
                 return _decision(status, revision, path, identifier, manifest, admission)
             except (KeyError, TypeError, ValueError, AttributeError, OSError):
                 return {"action": "reconcile", "planner": identifier, "reason": "invalid planner receipt"}
