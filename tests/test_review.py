@@ -3,9 +3,9 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from moneypenny.review import Revision, _automatic, _require_operator_release, _reviewer, _submit
+from moneypenny.review import Revision, _automatic, _reserved_review, _require_operator_release, _reviewer, _submit
 
 try:
     import grabowski_job_origin as origin
@@ -92,16 +92,19 @@ class ReviewTest(unittest.TestCase):
 
     def test_native_fallback_only_before_registration(self):
         def candidate(harness, provider):
+            flags = (["--effort", "high", "--permission-mode", "plan"] if harness == "claude"
+                     else ["-c", 'model_reasoning_effort="high"', "--sandbox", "read-only",
+                           "--ask-for-approval", "never"])
             return dict(route=harness + "-review", harness=harness, model="latest",
-                        effort="high", quota_pools=[harness], argv_prefix=[harness, "--model", "latest"],
+                        effort="high", quota_pools=[harness], argv_prefix=[harness, "--model", "latest", *flags],
                         provider_family=provider, paid_only=False, review_only=True,
                         execution_eligible_if_separately_authorized=True)
-        a, b = candidate("claude", "anthropic"), candidate("grok", "xai")
+        a, b = candidate("claude", "anthropic"), candidate("codex", "openai")
         plan = dict(reviewers=[a], review_fallbacks=[b], review_task_class="independent-review",
                     catalog_sha256="b" * 64, automatic_execution_authorized=True,
                     external_review_selection_allowed=True, review_status="recommended")
         pools = {key: dict(status="available", active_sessions=0, max_concurrency=1)
-                 for key in ("claude", "grok")}
+                 for key in ("claude", "codex")}
         prices = {key: dict(cost_mode="subscription_included", marginal_cost_usd=0, automatic_overage=False,
                             credits_allowed=False, payg_fallback_allowed=False) for key in pools}
         catalog = dict(validation=dict(valid=True, catalog_sha256=plan["catalog_sha256"]),
@@ -113,17 +116,47 @@ class ReviewTest(unittest.TestCase):
             return dict(item, route_id=route, authority="advisory_only", automatic_patch_apply=False,
                         catalog_sha256=plan["catalog_sha256"])
 
-        self.assertEqual(_automatic(catalog, plan, "openai", resolve)[0], a["route"])
+        self.assertEqual(_automatic(catalog, plan, "xai", resolve)[0], a["route"])
         self.assertEqual(_automatic(catalog, plan, "anthropic", resolve)[0], b["route"])
         with patch.dict(plan, external_review_selection_allowed=False), self.assertRaises(ValueError):
-            _automatic(catalog, plan, "openai", resolve)
+            _automatic(catalog, plan, "xai", resolve)
         with self.assertRaises(ValueError):
-            _automatic(catalog, plan, "openai", lambda x: dict(resolve(x), paid_only=True))
+            _automatic(catalog, plan, "xai", lambda x: dict(resolve(x), paid_only=True))
+        with patch.dict(a, argv_prefix=a["argv_prefix"] + ["--dangerously-skip-permissions"]), self.assertRaises(ValueError):
+            _automatic(catalog, plan, "xai", resolve)
+        with patch.dict(b, argv_prefix=b["argv_prefix"][:-4]), self.assertRaises(ValueError):
+            _automatic(catalog, plan, "anthropic", resolve)
+        with patch.dict(catalog, quota_pool_runtime={"codex": pools["codex"]}):
+            self.assertEqual(_automatic(catalog, plan, "xai", resolve)[0], b["route"])
         pools["claude"]["active_sessions"] = 1
-        self.assertEqual(_automatic(catalog, plan, "openai", resolve)[0], b["route"])
-        pools["grok"]["status"] = "unknown"
+        self.assertEqual(_automatic(catalog, plan, "xai", resolve)[0], b["route"])
+        pools["codex"]["status"] = "unknown"
         with self.assertRaises(ValueError):
-            _automatic(catalog, plan, "openai", resolve)
+            _automatic(catalog, plan, "xai", resolve)
+
+    def test_native_reservation_lifetime(self):
+        resources = Mock()
+        core = Mock()
+        lease = [{"resource_key": "service:coding-agent-pool:pool"}]
+        resources.acquire_resources.return_value = dict(leases=lease, expires_at_unix=time.time() + 1200)
+        core.grabowski_job_status.return_value = dict(unit="u", finalization_receipt=dict(valid=True),
+                                                     final_status="succeeded")
+        submit = Mock(return_value=dict(action="observe", unit="u"))
+        with patch.dict("sys.modules", grabowski_resources=resources, grabowski_operator_core=core):
+            with self.assertRaises(ValueError):
+                _reserved_review(("pool",), "run", Mock(side_effect=ValueError), submit)
+            submit.assert_not_called()
+            self.assertEqual(resources.release_resources.call_count, 1)
+            self.assertEqual(_reserved_review(("pool",), "run", Mock(), submit)["action"], "observe")
+            owner, keys = resources.acquire_resources.call_args.args
+            self.assertEqual(keys, ["service:coding-agent-pool:pool"])
+            resources.release_resources.assert_called_with(owner, keys, expected_leases=lease)
+            self.assertEqual(resources.release_resources.call_count, 2)
+            core.grabowski_job_status.side_effect = TimeoutError
+            self.assertEqual(_reserved_review(("pool",), "run", Mock(), submit)["action"], "reconcile")
+            submit.return_value = dict(action="reconcile")
+            _reserved_review(("pool",), "run", Mock(), submit)
+            self.assertEqual(resources.release_resources.call_count, 2)
 
     def test_subscription_and_picker(self):
         price = dict(cost_mode="subscription_included", marginal_cost_usd=0, automatic_overage=False,
