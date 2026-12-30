@@ -29,6 +29,20 @@ def allocate(root, binding, lost=False):
     return _submit(start, [], root, binding)
 
 
+def reservation(owner, keys, *, ttl_seconds, purpose):
+    expiry = int(time.time()) + ttl_seconds
+    return dict(owner_id=owner, expires_at_unix=expiry, leases=[
+        dict(resource_key=key, owner_id=owner, acquired_at_unix=1, updated_at_unix=1,
+             expires_at_unix=expiry, metadata_sha256="b" * 64) for key in keys])
+
+
+def pool_resources():
+    resources = Mock()
+    resources.acquire_resources.side_effect = reservation
+    resources._normalize_mutation_lease_snapshots.side_effect = lambda rows, **kw: rows
+    return resources
+
+
 class ReviewTest(unittest.TestCase):
     def setUp(self):
         self.target = Revision("run", "task", "a" * 64, "heimgewebe/example", 7, "1" * 40, "2" * 40)
@@ -196,12 +210,48 @@ class ReviewTest(unittest.TestCase):
             with patch.dict(price, {flag: True}):
                 self.assertFalse(_free(doc, key, review_harness="claude"))
 
+    @unittest.skipUnless(origin, "installed operator integration")
+    def test_invalid_review_reservations_cannot_submit(self):
+        import grabowski_resources as real
+
+        submit = Mock()
+        resources = pool_resources()
+        resources._normalize_mutation_lease_snapshots = real._normalize_mutation_lease_snapshots
+        with patch.dict("sys.modules", grabowski_resources=resources, grabowski_operator_core=Mock()), \
+                patch("moneypenny.review._require_operator_release"):
+            for defect in ("empty", "missing", "duplicate", "foreign", "bad-time", "nan", "wrong-minimum"):
+                def acquire(*args, **kwargs):
+                    reply = reservation(*args, **kwargs)
+                    rows = reply["leases"]
+                    if defect == "empty":
+                        rows.clear()
+                    elif defect == "missing":
+                        rows.pop()
+                    elif defect == "duplicate":
+                        rows[1] = rows[0]
+                    elif defect == "foreign":
+                        rows[1]["owner_id"] = "other"
+                    elif defect == "bad-time":
+                        rows[0]["expires_at_unix"] = float("inf")
+                    elif defect == "nan":
+                        reply["expires_at_unix"] = float("nan")
+                    else:
+                        reply["expires_at_unix"] += 1
+                    return reply
+                resources.acquire_resources.side_effect = acquire
+                with self.subTest(defect=defect), self.assertRaises((ValueError, PermissionError)):
+                    _reserved_review(("a", "b"), "run", Mock(), submit, wait=False)
+            submit.assert_not_called()
+            self.assertEqual(resources.release_resources.call_count, 2)
+            resources.acquire_resources.side_effect = reservation
+            submit.return_value = {"action": "observe", "unit": "u"}
+            self.assertEqual(_reserved_review(("b", "a"), "run", Mock(), submit, wait=False)["action"], "observe")
+            submit.assert_called_once()
+
     @patch("moneypenny.review._require_operator_release")
     def test_native_reservation_lifetime(self, check):
-        resources = Mock()
+        resources = pool_resources()
         core = Mock()
-        lease = [{"resource_key": "service:coding-agent-pool:pool"}]
-        resources.acquire_resources.return_value = dict(leases=lease, expires_at_unix=time.time() + 1200)
         core.grabowski_job_status.return_value = dict(unit="u", finalization_receipt=dict(valid=True),
                                                      final_status="succeeded")
         submit = Mock(return_value=dict(action="observe", unit="u"))
@@ -213,7 +263,7 @@ class ReviewTest(unittest.TestCase):
             self.assertEqual(_reserved_review(("pool",), "run", Mock(), submit, wait=True)["action"], "observe")
             owner, keys = resources.acquire_resources.call_args.args
             self.assertEqual(keys, ["service:coding-agent-pool:pool"])
-            resources.release_resources.assert_called_with(owner, keys, expected_leases=lease)
+            resources.release_resources.assert_called_with(owner, keys, expected_leases=resources._normalize_mutation_lease_snapshots.call_args.args[0])
             self.assertEqual(resources.release_resources.call_count, 2)
             core.grabowski_job_status.side_effect = TimeoutError
             self.assertEqual(_reserved_review(("pool",), "run", Mock(), submit, wait=True)["action"], "reconcile")
@@ -231,15 +281,14 @@ class ReviewTest(unittest.TestCase):
             with self.assertRaises(ValueError), patch("sys.stderr"):
                 _reserved_review(("pool",), "run", Mock(side_effect=ValueError), submit, wait=True)
             with patch("moneypenny.review.time.time", side_effect=[0, 400]):
-                resources.acquire_resources.return_value = dict(leases=lease, expires_at_unix=1200)
+                resources.acquire_resources.side_effect = lambda owner, keys, **kw: dict(
+                    owner_id=owner, leases=[dict(expires_at_unix=1200)], expires_at_unix=1200)
                 result = _reserved_review(("pool",), "run", Mock(), submit, wait=True)
                 self.assertEqual(result["action"], "reconcile")
                 self.assertEqual(result["unit"], "u")
 
     def test_definite_pre_registration_failure_releases_only_own_pool(self):
-        resources = Mock()
-        lease = [{"resource_key": "service:coding-agent-pool:pool"}]
-        resources.acquire_resources.return_value = dict(leases=lease, expires_at_unix=time.time() + 1400)
+        resources = pool_resources()
         start = Mock(return_value={"dispatch_outcome": "not_started", "unit": None})
         with patch.dict("sys.modules", grabowski_resources=resources, grabowski_operator_core=Mock()), \
                 patch("moneypenny.review._require_operator_release"):
@@ -247,12 +296,11 @@ class ReviewTest(unittest.TestCase):
                                       lambda: _submit(start, [], ".", self.binding), wait=True)
         self.assertEqual(result["action"], "reconcile")
         owner, keys = resources.acquire_resources.call_args.args
-        resources.release_resources.assert_called_once_with(owner, keys, expected_leases=lease)
+        resources.release_resources.assert_called_once_with(owner, keys, expected_leases=resources._normalize_mutation_lease_snapshots.call_args.args[0])
         start.assert_called_once()
 
     def test_missing_unit_does_not_release_pool(self):
-        resources = Mock()
-        resources.acquire_resources.return_value = dict(leases=[{}], expires_at_unix=time.time() + 1400)
+        resources = pool_resources()
         start = Mock(return_value={"dispatch_outcome": "not_started"})
         with patch.dict("sys.modules", grabowski_resources=resources, grabowski_operator_core=Mock()), \
                 patch("moneypenny.review._require_operator_release"):

@@ -234,21 +234,30 @@ def _reserved_review(pools, run, preflight, submit, *, wait):
     verified terminal job permits early release after submission.
     """
     from grabowski_operator_core import grabowski_job_status
-    from grabowski_resources import acquire_resources, release_resources
+    from grabowski_resources import acquire_resources, release_resources, _normalize_mutation_lease_snapshots
 
+    if not pools or len(set(pools)) != len(pools) or not all(
+            isinstance(k, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", k) for k in pools):
+        raise ValueError("invalid review pools")
     owner = "review:" + uuid.uuid4().hex
     keys = ["service:coding-agent-pool:" + key for key in sorted(pools)]
     required = _REVIEW_SECONDS
     lease = acquire_resources(owner, keys, purpose=f"Bound review for {run}", ttl_seconds=required + 120)
+    # Never submit or free anything on a foreign or incomplete generation.
+    snapshots = _normalize_mutation_lease_snapshots(
+        lease["leases"], expected_owner_id=owner, resource_keys=keys)
     expiry = lease["expires_at_unix"]
 
     def release():
         try:
-            release_resources(owner, keys, expected_leases=lease["leases"])
+            release_resources(owner, keys, expected_leases=snapshots)
         except Exception as exc:
             return type(exc).__name__
 
     try:
+        if (lease.get("owner_id") != owner or type(expiry) is not int
+                or expiry != min(row["expires_at_unix"] for row in snapshots)):
+            raise ValueError("invalid review reservation")
         preflight()
         if expiry - time.time() < required:
             raise ValueError("review admission took too long")
