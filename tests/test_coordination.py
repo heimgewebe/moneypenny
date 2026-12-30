@@ -113,6 +113,26 @@ class Coordination(unittest.TestCase):
                     c.coordinate(r)
             self.assertEqual(review.call_count, 1)
 
+    def test_concurrent_review_precedes_every_planner_outcome(self):
+        r = target()
+        role = Mock()
+        role.current_binding.return_value = (r.head, "c" * 64, False)
+        with patch.dict(sys.modules, grabowski_agent_role=role), \
+                patch.object(c, "_require_operator_release"), \
+                patch.object(c, "_workspace", return_value=(Path.cwd(), ["lease"], 2)), \
+                patch.object(c, "observe") as scan, patch.object(c, "_plan") as plan, \
+                patch.object(c, "first_review") as review:
+            for action in ("WAIT", "REWORK", "reconcile", "REVIEW"):
+                plan.return_value = {"action": action}
+                scan.side_effect = [fresh(), settled()]
+                self.assertEqual(c.coordinate(r)["action"], "operator_acceptance_required")
+                scan.side_effect = [fresh(), dict(fresh(), errors=["busy"])]
+                self.assertEqual(c.coordinate(r)["action"], "reconcile")
+                if action != "REVIEW":
+                    scan.side_effect = [fresh(), fresh()]
+                    self.assertEqual(c.coordinate(r)["action"], action)
+            review.assert_not_called()
+
     def test_review_entry_cannot_rebind_the_original_generation(self):
         from moneypenny import review
         with patch.object(review, "_workspace", return_value=(Path.cwd(), ["other"], 2)):

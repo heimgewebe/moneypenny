@@ -206,13 +206,13 @@ def coordinate(revision: Revision):
     if _review_state(scan) == "new":
         plan = _plan(revision, path, validate)
         result["plan"] = plan
-        if plan["action"] != "REVIEW":
-            validate()
-            return dict(result, action=plan["action"])
+        # A concurrent review can finish during any planner outcome.
         validate()
         scan = observe(revision, fingerprint)
         if _review_state(scan) == "new":
             validate()
+            if plan["action"] != "REVIEW":
+                return dict(result, action=plan["action"])
             dispatch = first_review(revision, author="openai", wait=True,
                                     expected_workspace=(path, generation, size),
                                     expected_diff=fingerprint)
