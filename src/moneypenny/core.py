@@ -46,6 +46,10 @@ class Wake:
             raise ValueError("wake must identify event and task")
 
 
+def _route_id(value: object) -> bool:
+    return type(value) is str and bool(value) and value.isprintable() and value == value.strip()
+
+
 @dataclass(frozen=True)
 class Route:
     route_id: str
@@ -58,7 +62,7 @@ class Route:
     @property
     def admissible(self) -> bool:
         return bool(
-            self.route_id and self.account_binding and self.available is True
+            _route_id(self.route_id) and self.account_binding and self.available is True
             and type(self.available_slots) is int and self.available_slots > 0
             and self.cost_excluded is True and self.owner_enabled is True
         )
@@ -341,7 +345,7 @@ def allowed(snapshot: Snapshot, decision: Decision) -> bool:
         return decision.action == fixed.action and decision.route_id is None
     if decision.action in (Action.WAIT, Action.REPORT_BLOCKER):
         return decision.route_id is None
-    if decision.action is not Action.DISPATCH:
+    if decision.action is not Action.DISPATCH or not _route_id(decision.route_id):
         return False
     return any(
         route.route_id == decision.route_id and _worker(snapshot, route)

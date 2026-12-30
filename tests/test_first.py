@@ -32,7 +32,7 @@ class FirstPickup(TestCase):
         self.handoff = dict(identity, **self.cfg, request_id=key, origin_ref="bureau:" + rid,
                             host="heim-pc", resource_keys=["service:one"])
         n.readback.return_value = self.run, self.handoff
-        n.adapter.dispatch.return_value = n.adapter.recover.return_value = "native-id"
+        n.dispatch_run.return_value = "native-id"
         n.store.run.return_value = dict(self.run, external_system=SYSTEM, external_id="native-id")
 
     def test_exact_claim_and_receipt(self):
@@ -42,10 +42,16 @@ class FirstPickup(TestCase):
                          expected_task_state="ready", expected_task_spec_sha256="f" * 64, attempt=1))
         self.assertNotIn("registry_root", request)
         self.assertEqual(request["task_id"], "TASK")
-        self.n.store.prepare_dispatch.assert_called_once_with(rid, SYSTEM, handoff=self.handoff)
-        self.n.adapter.dispatch.assert_called_once_with(self.handoff)
-        self.n.check_receipt.assert_called_once_with("native-id", self.handoff)
-        self.n.store.bind.assert_called_once_with(rid, SYSTEM, "native-id", request_id=key)
+        self.n.dispatch_run.assert_called_once_with(self.run, self.handoff, approval)
+        self.n.store.prepare_dispatch.assert_not_called()
+        self.n.adapter.dispatch.assert_not_called()
+        self.n.store.bind.assert_not_called()
+
+    def test_unapproved_execution_fields_are_not_forwarded(self):
+        for key in ("env", "budget", "provider", "cpu_weight", "network", "shell"):
+            with patch.dict(self.cfg, {key: "extra"}):
+                self.assertEqual(first(self.n, approval)["action"], "WAIT")
+        self.n.pickup.assert_not_called()
 
     def test_worker_is_scoped(self):
         self.assertNotEqual(WORKER, "grabowski-primary")
@@ -91,8 +97,8 @@ class FirstPickup(TestCase):
         self.n.observe.return_value = replace(obs, active_run_id=rid)
         self.assertEqual(first(self.n, approval)["action"], "BOUND")
         self.n.pickup.assert_called_once()
-        self.n.store.prepare_dispatch.assert_called_once()
-        self.n.adapter.dispatch.assert_called_once()
+        self.n.dispatch_run.assert_called_once()
+        self.n.adapter.dispatch.assert_not_called()
 
     def test_existing_unprepared_requires_same_identity(self):
         self.n.observe.return_value = replace(obs, active_run_id=rid)
@@ -111,37 +117,66 @@ class FirstPickup(TestCase):
             first(self.n, approval)
         self.n.store.prepare_dispatch.assert_not_called()
         self.n.ready.side_effect = None
-        self.n.store.prepare_dispatch.side_effect = RuntimeError
-        with self.assertRaises(RuntimeError):
-            first(self.n, approval)
+        self.n.dispatch_run.side_effect = RuntimeError
+        self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
         self.n.adapter.dispatch.assert_not_called()
 
     def test_lost_reply_and_recovery(self):
-        self.n.adapter.dispatch.side_effect = TimeoutError
+        self.n.dispatch_run.side_effect = [TimeoutError, RuntimeError, "native-id"]
         self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
-        self.n.store.mark_dispatch_uncertain.assert_called_once_with(rid, "TimeoutError")
         self.n.observe.return_value = replace(obs, active_run_id=rid)
         self.run.update(external_state="dispatch-uncertain", external_system=SYSTEM)
-        self.n.adapter.recover.return_value = None
         self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
-        self.n.store.bind.assert_not_called()
-        self.n.adapter.recover.return_value = "native-id"
         self.assertEqual(first(self.n, approval)["action"], "BOUND")
-        self.n.adapter.dispatch.assert_called_once()
+        self.n.store.bind.assert_not_called()
+        self.n.adapter.dispatch.assert_not_called()
         self.n.pickup.assert_called_once()
 
     def test_foreign_executor(self):
-        self.n.adapter.recover.return_value = "other"
+        self.n.dispatch_run.return_value = "other"
         self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
         self.n.store.bind.assert_not_called()
 
     def test_restart_after_prepare(self):
         self.n.observe.return_value = replace(obs, active_run_id=rid)
         self.run.update(external_state="dispatching", external_system=SYSTEM)
-        self.n.adapter.recover.return_value = None
+        self.n.dispatch_run.side_effect = [RuntimeError, "native-id"]
         self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
+        self.assertEqual(first(self.n, approval)["action"], "BOUND")
         self.n.adapter.dispatch.assert_not_called()
         self.n.pickup.assert_not_called()
+
+    def test_guarded_dispatch_binds_receipt_and_revalidates_prepared_lease(self):
+        native = Native.__new__(Native)
+        native.reg, native.v2, native._runtime = Mock(), Mock(), Mock()
+        native._store, native.p, native.adapter, native.adapter_module = Mock(), Mock(), Mock(), Mock()
+        native.registry, native.db, native.reader = Mock(), Mock(), Mock()
+        native.verify, native._effect, native.workspace, native.check_receipt = Mock(), Mock(), Mock(), Mock()
+        native.reader.run.return_value = self.run
+        self.run.update(external_state="dispatching", external_system=SYSTEM)
+        self.handoff.update(cpu_weight=100, io_weight=100, memory_max_bytes=None)
+        native.v2.grabowski_handoff.return_value = self.handoff
+        send = native.v2.Dispatcher.return_value.dispatch_run
+        send.return_value = {"dispatch": {"external_id": "native-id"}}
+        native.dispatch_run(self.run, self.handoff, approval)
+        kwargs = send.call_args.kwargs
+        self.assertIs(kwargs["recover_unstarted"], True)
+        self.assertEqual(kwargs["expected_envelope_sha256"], self.run["envelope_sha256"])
+        with patch("moneypenny.native.time.time", return_value=100):
+            for expiry in (580, 581):
+                native.p.prepared_task_leases.return_value = [{"expires_at_unix": expiry}]
+                if expiry == 580:
+                    with self.assertRaises(ValueError):
+                        kwargs["validate_prepared"]()
+                else:
+                    kwargs["validate_prepared"]()
+        native.adapter.recover.return_value = "other"
+        with self.assertRaises(ValueError):
+            kwargs["verify_receipt"]("native-id", self.handoff)
+        native.check_receipt.assert_not_called()
+        native.adapter.recover.return_value = "native-id"
+        kwargs["verify_receipt"]("native-id", self.handoff)
+        native.check_receipt.assert_called_once_with("native-id", self.handoff)
 
     def test_bad_observation_without_run(self):
         self.n.observe.return_value = replace(obs, status="failed")

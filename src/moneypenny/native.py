@@ -110,6 +110,12 @@ class Native:
 
     def contract(self, spec):
         self._effect()
+        # Refuse the claim before allocating a workspace on older deployments.
+        import inspect
+        dispatch = getattr(self.v2.Dispatcher, "dispatch_run", None)
+        if (not callable(dispatch) or "recover_unstarted" not in inspect.signature(dispatch).parameters
+                or not callable(getattr(self.adapter_module.GrabowskiTaskAdapter, "registration_window", None))):
+            raise ValueError("Bureau guarded dispatch unavailable")
         self.reg = self.v2.Registry.load(self.registry)
         task = self.v2._task_from_authoritative_spec(spec, "", decoded_json=True)
         keys = sorted(self.v2.grabowski_resource_keys_for_task(self.reg.resources, task))
@@ -197,6 +203,49 @@ class Native:
                 or binding["lease_snapshots"] != coord["stored_lease_binding"]["lease_snapshots"]
                 or binding["min_expires_at_unix"] <= time.time() + handoff["runtime_seconds"] + 300):
             raise ValueError("executor lease not current")
+
+    def dispatch_run(self, run, handoff, approval):
+        """Use Bureau's single dispatch transaction, including recovery."""
+        rid = run["run_id"]
+        dispatcher = self.v2.Dispatcher(
+            self.reg, self.store, self.v2.AdapterRegistry([self.adapter]), enforce_runtime_gate=True,
+            runtime_identity=self._runtime.bureau_runtime_identity(self.registry, state_path=self.db))
+        auth = self.v2.explicit_operator_approval(
+            source=approval.source(), approved=True, reviewer=WORKER,
+            reference=rid, task_id=approval.task, scope="agent_dispatch")
+
+        def validate():
+            self.verify()
+            current = self.reader.run(rid)
+            if (any(current[k] != run[k] for k in (
+                    "external_state", "external_id", "worker_id", "envelope_sha256", "attempt"))
+                    or self.v2.grabowski_handoff(self.reg, self.reader, rid) != handoff):
+                raise ValueError("assignment or frozen handoff changed")
+            self.workspace(run)
+            # A committed dispatching row is intentionally not an interactive
+            # assignment. Grabowski verifies its original worker, heartbeat,
+            # journal, execution identity and lease snapshots in this state.
+            if run["external_state"] == "dispatching":
+                identity = self.adapter_module._bureau_operation_identity(handoff)
+                execution = {key: handoff[key] for key in (
+                    "host", "cwd", "argv", "runtime_seconds", "cpu_weight", "io_weight",
+                    "memory_max_bytes", "resume_policy", "resource_keys")}
+                rows = self.p.prepared_task_leases(rid, identity, execution)
+                if (not rows or any(type(row.get("expires_at_unix")) is not int
+                        or row["expires_at_unix"] <= time.time() + handoff["runtime_seconds"] + 300
+                        for row in rows)):
+                    raise ValueError("insufficient remaining executor lease")
+
+        def receipt(external, actual):
+            if actual != handoff or self.adapter.recover(handoff["request_id"]) != external:
+                raise ValueError("executor request binding changed")
+            self.check_receipt(external, actual)
+            self.verify()
+
+        response = dispatcher.dispatch_run(
+            rid, worker_id=WORKER, expected_envelope_sha256=run["envelope_sha256"],
+            approval=auth, validate_prepared=validate, verify_receipt=receipt, recover_unstarted=True)
+        return response["dispatch"]["external_id"]
 
     def check_receipt(self, external, handoff):
         expected = self.adapter_module._bureau_operation_identity(handoff)

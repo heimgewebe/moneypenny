@@ -200,6 +200,17 @@ class Tests(unittest.TestCase):
         Coordinator(a, "dot", budget=b, model=m).handle(self.event)
         self.assertEqual((a.calls, b.reserved, m.calls), ([], 0, 0))
 
+    def test_noncanonical_route_never_dispatches(self):
+        for offered, chosen in ((1, True), (True, 1), ("agent-a", True), ("", ""),
+                                (" x", " x"), ("x ", "x "), ("a\nb", "a\nb")):
+            with self.subTest(offered=offered, chosen=chosen):
+                r = Route(offered, "account-a", True, True, True)
+                a = Authority(ready(routes=(r,)))
+                m = Model(Decision(Action.DISPATCH, "eligible", chosen))
+                Coordinator(a, "dot", advisory_only=False, budget=Budget(), model=m).handle(self.event)
+                self.assertNotIn("apply", a.calls)
+                self.assertEqual(a.effects, {})
+
     def test_effects_require_explicit_boolean_false(self):
         for flag in (None, 0, 0.0, "", [], {}, "false", True):
             with self.subTest(flag=flag):

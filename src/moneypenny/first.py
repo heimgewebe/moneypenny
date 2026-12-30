@@ -53,7 +53,9 @@ def _local(execution):
         return False
     args = execution.get("argv")
     seconds = execution.get("runtime_seconds")
-    return (execution.get("mode") == SYSTEM and execution.get("policy") == "autonomous"
+    fields = {"mode", "policy", "preferred_host", "resume_policy", "runtime_seconds", "argv",
+              "cwd", "working_repository", "grabowski_resources"}
+    return (set(execution) <= fields and execution.get("mode") == SYSTEM and execution.get("policy") == "autonomous"
             and execution.get("preferred_host") == "heim-pc"
             and execution.get("resume_policy") == "never"
             and type(seconds) is int and 1 <= seconds <= 3000
@@ -80,46 +82,29 @@ def _check(grant, run, handoff, execution, keys, digest, workspace):
         raise ValueError("frozen handoff mismatch")
 
 
-def _deliver(native, run, handoff):
-    """Only a successful native prepare transaction can reach dispatch."""
+def _deliver(native, run, handoff, approval):
+    """Only Bureau prepares, registers and binds the exact assignment."""
     rid, key = run["run_id"], handoff["request_id"]
-    adapter = native.adapter
     result = dict(run=rid, request=key, action="RECONCILE")
-    active = run["external_state"]
-    if active is None:
+    if run["external_state"] is None:
         if (run["state"] != "assigned" or run["external_id"] is not None
                 or run["external_system"] is not None or run["error"] is not None):
             return result
-        # Complete all fallible Penny checks before consuming the single
-        # send right. Grabowski's prepared_task_leases checks the handoff
-        # and generation twice. adopt_bureau_execution atomically requires
-        # the same snapshots and at least runtime + 300 seconds remaining.
-        store = native.store
         native.ready(run, handoff)
-        # A lost prepare response or another winner exits before any send.
-        store.prepare_dispatch(rid, SYSTEM, handoff=handoff)
-        try:
-            sent = adapter.dispatch(handoff)
-        except Exception as exc:
-            # Even a timeout before the reply can mean a real invocation.
-            native.store.mark_dispatch_uncertain(rid, type(exc).__name__)
+    elif (run["external_system"] != SYSTEM or not (run["external_id"]
+            or run["external_state"] in ("dispatching", "dispatch-uncertain"))):
+        return result
+    try:
+        external = native.dispatch_run(run, handoff, approval)
+        row = native.store.run(rid)
+        if (not isinstance(external, str) or not external or row["external_system"] != SYSTEM
+                or row["external_id"] != external or row["dispatch_request_id"] != key
+                or row["envelope_sha256"] != run["envelope_sha256"]):
             return result
-    elif (run["external_system"] == SYSTEM
-          and (active in ("dispatching", "dispatch-uncertain") or run["external_id"])):
-        sent = run["external_id"]
-    else:
-        return result
-    external = adapter.recover(key)
-    if not external or (sent is not None and external != sent):
-        return result
-    native.check_receipt(external, handoff)
-    native.verify()
-    if run["external_id"] is None:
-        native.store.bind(rid, SYSTEM, external, request_id=key)
-    row = native.store.run(rid)
-    if (row["external_system"] != SYSTEM or row["external_id"] != external
-            or row["dispatch_request_id"] != key):
-        return result
+    except Exception as exc:
+        # Even a timeout can follow successful registration. The next wake
+        # re-enters Bureau with the original identity, never an alternate send.
+        return dict(result, error=type(exc).__name__)
     return dict(result, action="BOUND", executor=external)
 
 
@@ -156,4 +141,4 @@ def first(native, approval):
         rid = claim["run_id"]
     run, handoff = native.readback(rid, approval)
     _check(approval, run, handoff, spec["execution"], keys, digest, workspace)
-    return _deliver(native, run, handoff)
+    return _deliver(native, run, handoff, approval)
