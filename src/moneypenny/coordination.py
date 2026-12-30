@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 
-from .review import Revision, _free, _require_operator_release, _workspace, first_review, observe
+from .review import ReviewUnavailable, Revision, _same_checkout, _free, _launch_window, _require_operator_release, _workspace, first_review, observe
 
 
 def _identity(revision):
@@ -36,8 +36,10 @@ def _choices(catalog):
     if not (catalog["validation"]["valid"] is True and catalog["state_status"] == "current"
             and catalog["catalog_fresh"] is True and catalog["automatic_execution_authorized"] is True
             and inventory["status"] == "observed" and inventory["remote_usage_authenticated"] is True
-            and inventory["account_binding_sha256"] and _free(catalog, pool)
+            and isinstance(inventory.get("account_binding_sha256"), str)
+            and re.fullmatch("[0-9a-f]{64}", inventory["account_binding_sha256"]) and _free(catalog, pool)
             and usage["quota_status"] == "measured" and type(left) in (float, int)
+            and type(usage.get("reserve_floor")) in (int, float)
             and 0 <= usage["reserve_floor"] < left <= 1):
         return []
     choices = []
@@ -62,6 +64,21 @@ def _same_account(live, inventory, model):
             and "high" in live["models"].get(model, []))
 
 
+def _planner_contract(contract):
+    model = contract["model"]
+    prefix = ["codex", "--model", model, "-c", 'model_reasoning_effort="high"']
+    if not (re.fullmatch(r"gpt-\d+(?:\.\d+)?-[a-z0-9-]+", model)
+            and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", contract["route_id"])
+            and all(re.fullmatch("[0-9a-f]{64}", contract[k])
+                    for k in ("catalog_sha256", "route_contract_sha256"))
+            and contract["harness"] == "codex" and contract["effort"] == "high"
+            and contract["argv_prefix"] == prefix and contract["paid_only"] is False
+            and contract["quota_pools"] == ["openai-agentic"]
+            and contract["authority"] == "advisory_only" and contract["automatic_patch_apply"] is False):
+        raise ValueError("unapproved planner contract")
+    return prefix
+
+
 def _planner(path):
     import grabowski_coding_agent_router as router
 
@@ -71,16 +88,13 @@ def _planner(path):
             contract = router.contrast_route_execution_contract(route)
         except router.CodingAgentRouterError:
             continue
-        prefix = ["codex", "--model", model, "-c", 'model_reasoning_effort="high"']
         if contract["effort"] != "high":
             continue
         digest = catalog["validation"]["catalog_sha256"]
-        if not (contract["catalog_sha256"] == digest and contract["route_id"] == route
-                and contract["harness"] == "codex" and contract["model"] == model
-                and contract["argv_prefix"] == prefix and contract["paid_only"] is False
-                and contract["quota_pools"] == ["openai-agentic"]
-                and contract["authority"] == "advisory_only" and contract["automatic_patch_apply"] is False):
-            raise ValueError("unapproved planner contract")
+        if (contract["catalog_sha256"] != digest or contract["route_id"] != route
+                or contract["model"] != model):
+            raise ValueError("planner selection changed")
+        prefix = _planner_contract(contract)
         # Use the same default home and credential-free environment as the
         # native candidate runner. No API credentials or custom provider.
         import tomllib
@@ -104,28 +118,42 @@ def _planner(path):
         check = router.coding_agent_pre_dispatch_admission(command, cwd=str(path))
         if (check["admitted"] is True and check["matched_route_ids"] == [route]
                 and check["catalog_sha256"] == digest):
-            return route
+            return contract
     return None
 
 
-def _decision(status, revision, path, identifier):
+def _decision(status, revision, path, identifier, manifest, admission=None):
     request, _, digest = _identity(revision)
     budget = status["budget_contract"]
     if not (status["competition_id"] == identifier and status["request_id"] == request
             and status["task_sha256"] == digest and status["repository"] == str(path)
             and status["expected_head"] == revision.head and status["provider"] == "codex"
             and status["mode"] == "contrast" and status["authority"] == "advisory_only"
-            and status["automatic_apply"] is False and budget["requested_max_usd"] == 0
+            and status["automatic_apply"] is False
+            and type(budget["requested_max_usd"]) in (int, float) and budget["requested_max_usd"] == 0
             and budget["paid_execution_authorized"] is False
             and budget["cost_basis"] == "catalog-zero-marginal-route"):
         raise ValueError("planner receipt mismatch")
     if not (status["candidate_ready"] is True and status["receipt_present"] is True
-            and status["task"]["state"] == "completed" and status["task"]["attempt"] == 1):
+            and status["task"]["state"] == "completed" and type(status["task"]["attempt"]) is int
+            and status["task"]["attempt"] == 1 and isinstance(status["task"]["task_id"], str)
+            and status["task"]["task_id"].strip()):
         return {"action": "reconcile", "planner": identifier}
+    # Grabowski verifies packet, runner and receipt against this original
+    # manifest. Never use today's routing or available quota as history.
+    contract = manifest["route_contract"]
+    _planner_contract(contract)
+    if (manifest["competition_id"] != identifier or manifest["task_id"] != status["task"]["task_id"]
+            or any(manifest[k] != status[k] for k in (
+                "request_id", "task_sha256", "expected_head", "repository", "provider", "mode"))
+            or (admission is not None and admission != contract)):
+        raise ValueError("planner admission changed")
     candidate = status["candidate"]
     evidence = candidate["route_evidence"]
     if (candidate["competition_id"] != identifier or candidate["patch_available"] is not False
-            or evidence["quota_pools"] != ["openai-agentic"]
+            or any(evidence[k] != contract[k] for k in (
+                "route_id", "model", "catalog_sha256", "route_contract_sha256", "quota_pools"))
+            or not isinstance(candidate["approach_summary"], str)
             or not re.fullmatch("[a-f0-9]{64}", candidate["receipt_sha256"])):
         raise ValueError("unverified advice")
     # Unknown formatting is a visible handoff, never a permanent inferred
@@ -137,17 +165,25 @@ def _decision(status, revision, path, identifier):
             "receipt": candidate["receipt_sha256"], "model": evidence["model"]}
 
 
-def _plan(revision, path, validate):
+def _admission_summary(contract):
+    # Frozen by Grabowski in the request fingerprint and original packet.
+    # The identifier remains stable across changes of route and capacity.
+    raw = json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return "Penny admitted planner contract SHA256 " + hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _plan(revision, path, validate, generation):
     import grabowski_agent_competition as native
 
     request, prompt, digest = _identity(revision)
     identifier = native._competition_id("codex", "contrast", digest, request)
     directory = native._competition_dir(identifier)
+    admission = None
     try:
         directory.lstat()
     except FileNotFoundError:
-        route = _planner(path)
-        if route is None:
+        admission = _planner(path)
+        if admission is None:
             return {"action": "WAIT", "reason": "planner unavailable"}
         raw = subprocess.run(
             ["/run/current-system/sw/bin/git", "diff", "--no-renames", "--raw", "--abbrev=40", "-z",
@@ -165,48 +201,91 @@ def _plan(revision, path, validate):
             return {"action": "operator_scope_required", "reason": "use guarded first_review separately"}
         paths = [p.decode("ascii") for p in paths]
         if "src/moneypenny/review.py" not in paths:
+            if len(paths) == 20:
+                return {"action": "operator_scope_required", "reason": "review context exceeds file limit"}
             paths.append("src/moneypenny/review.py")
         validate()
+        # The native task reserves its timeout plus 180s. Existing receipts
+        # bypass this start path, including during an operator upgrade.
+        if not _launch_window(generation, 600 + 180):
+            return {"action": "WAIT", "reason": "assignment too short for a new plan"}
+        resources = getattr(getattr(native, "tasks", None), "resources", None)
+        guard = getattr(resources, "require_bureau_competition_lease", None)
+        if not callable(guard):
+            return {"action": "WAIT", "reason": "operator lacks conditional planner admission"}
         try:
-            # Only the included ChatGPT CLI. There is no metered API budget.
-            native.grabowski_agent_competition_start(
-                request_id=request, provider="codex", mode="contrast", route_id=route,
-                repository=str(path), expected_head=revision.head, task=prompt,
-                allowed_paths=paths, context_paths=paths, timeout_seconds=600,
-                max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
+            keys = native._competition_task_resource_keys(identifier, dict(
+                repository=str(path), expected_head=revision.head,
+                task_sha256=digest, provider="codex", mode="contrast"))
+            with guard(generation[0], repo=revision.repo, workspace=path,
+                       runtime_seconds=600 + 180, keys=keys):
+                native.grabowski_agent_competition_start(
+                    request_id=request, provider="codex", mode="contrast", route_id=admission["route_id"],
+                    repository=str(path), expected_head=revision.head, task=prompt,
+                    primary_summary=_admission_summary(admission),
+                    allowed_paths=paths, context_paths=paths, timeout_seconds=600,
+                    max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
         except Exception as exc:
             return {"action": "reconcile", "planner": identifier, "error": type(exc).__name__}
     deadline = time.monotonic() + 610
     while True:
         status = native.grabowski_agent_competition_status(identifier)
-        if status.get("manifest_present") is not True:
+        if (not isinstance(status, dict) or status.get("manifest_present") is not True
+                or type(status.get("candidate_ready")) is not bool
+                or not isinstance(status.get("task"), dict)
+                or not isinstance(status["task"].get("state"), str)):
             return {"action": "reconcile", "planner": identifier}
         if (status["candidate_ready"] or status["task"]["state"] not in ("queued", "running", "launching", "starting")
                 or time.monotonic() >= deadline):
-            return _decision(status, revision, path, identifier)
+            try:
+                if status["candidate_ready"] is not True:
+                    return {"action": "reconcile", "planner": identifier}
+                manifest = native._validated_manifest(identifier)
+                packet = native._validated_packet(identifier)
+                if (packet["packet_sha256"] != manifest["packet_sha256"]
+                        or packet["primary_summary"] != _admission_summary(manifest["route_contract"])):
+                    return {"action": "reconcile", "planner": identifier, "reason": "unverified planner admission"}
+                return _decision(status, revision, path, identifier, manifest, admission)
+            except (KeyError, TypeError, ValueError, AttributeError, OSError):
+                return {"action": "reconcile", "planner": identifier, "reason": "invalid planner receipt"}
         time.sleep(8)
 
 
 def _review_state(scan):
-    if (scan["status"] == "not_applicable" and not scan["errors"]
-            and scan["attempt_count"] == 0 and not scan["attempts"]
-            and scan["skipped_prelaunch_stub_count"] == 0):
-        return "new"
-    for item in scan["attempts"]:
-        if item.get("classification") == "material_reject":
-            return "rework"
-    if (scan["status"] == "settled" and not scan["errors"] and scan["attempt_count"] == 1
-            and len(scan["attempts"]) == 1):
-        item = scan["attempts"][0]
-        if (item.get("classification") == "pass" and item.get("verdict") == "PASS_THIS_REVISION"
-                and item.get("terminal") is True and item.get("terminal_status") == "succeeded"
-                and item.get("review_provider_family") == "anthropic" and item.get("slot") == "claude"
-                and item.get("review_role_verified") is True and item.get("review_route_verified") is True
-                and item.get("independence_verified") is True and item.get("diff_identity_deferred") is False
-                and type(item.get("material_findings")) is int and item["material_findings"] == 0
-                and re.fullmatch("grabowski-job-[a-f0-9]{12}", item.get("unit") or "")
-                and re.fullmatch("[a-f0-9]{64}", item.get("review_role_receipt_sha256") or "")):
-            return "operator_acceptance_required"
+    if (not isinstance(scan, dict) or type(scan.get("errors")) is not list
+            or type(scan.get("attempts")) is not list
+            or type(scan.get("attempt_count")) is not int
+            or scan["attempt_count"] != len(scan["attempts"])
+            or not all(isinstance(item, dict) for item in scan["attempts"])):
+        return "reconcile"
+    if (type(scan.get("skipped_prelaunch_stub_count")) is not int
+            or scan["skipped_prelaunch_stub_count"] != 0):
+        return "reconcile"
+    if scan["attempt_count"] == 0:
+        return "new" if scan.get("status") == "not_applicable" and not scan["errors"] else "reconcile"
+    if scan["attempt_count"] != 1:
+        return "reconcile"
+    item = scan["attempts"][0]
+    unit = item.get("unit")
+    receipt = item.get("review_role_receipt_sha256")
+    if not (item.get("terminal") is True and item.get("terminal_status") == "succeeded"
+            and item.get("review_provider_family") == "anthropic" and item.get("slot") == "claude"
+            and item.get("review_role_verified") is True and item.get("review_route_verified") is True
+            and item.get("independence_verified") is True and item.get("diff_identity_deferred") is False
+            and type(item.get("material_findings")) is int
+            and isinstance(unit, str) and re.fullmatch("grabowski-job-[a-f0-9]{12}", unit)
+            and isinstance(receipt, str) and re.fullmatch("[a-f0-9]{64}", receipt)):
+        return "reconcile"
+    if (scan.get("status") == "settled" and not scan["errors"]
+            and item.get("classification") == "pass" and item.get("verdict") == "PASS_THIS_REVISION"
+            and item["material_findings"] == 0):
+        return "operator_acceptance_required"
+    # A single verified rejection itself blocks the native named slot.
+    if (scan.get("status") == "blocked" and item.get("classification") == "material_reject"
+            and item.get("verdict") == "REJECT_THIS_REVISION" and item["material_findings"] > 0
+            and scan["errors"] == [f"decision_review_material_reject:claude:{unit}",
+                                  "decision_review_named_provider_slot_without_independent_pass:claude"]):
+        return "rework"
     return "reconcile"
 
 
@@ -228,13 +307,13 @@ def coordinate(revision: Revision):
         raise ValueError("unsupported repository")
     path, generation, size = _workspace(revision)
     head, fingerprint, dirty = current_binding(path, revision.base)
-    if dirty or head != revision.head:
+    if dirty is not False or head != revision.head:
         raise ValueError("unbound source")
 
     def validate():
         _require_operator_release()
         if (_workspace(revision) != (path, generation, size)
-                or current_binding(path, revision.base) != (head, fingerprint, False)):
+                or not _same_checkout(current_binding(path, revision.base), head, fingerprint)):
             raise ValueError("assignment changed")
         return size
 
@@ -242,7 +321,7 @@ def coordinate(revision: Revision):
     result = {"run": revision.run, "head": head, "diff": patch, "workspace_diff": fingerprint}
     scan = observe(revision, patch)
     if _review_state(scan) == "new":
-        plan = _plan(revision, path, validate)
+        plan = _plan(revision, path, validate, generation)
         result["plan"] = plan
         # A concurrent review can finish during any planner outcome.
         validate()
@@ -251,12 +330,21 @@ def coordinate(revision: Revision):
             validate()
             if plan["action"] != "REVIEW":
                 return dict(result, action=plan["action"])
-            dispatch = first_review(revision, author="openai", wait=True,
-                                    expected_workspace=(path, generation, size),
-                                    expected_diff=fingerprint)
-            result["dispatch"] = dispatch["action"]
-            scan = observe(revision, patch)
+            try:
+                dispatch = first_review(revision, author="openai", wait=True,
+                                        expected_workspace=(path, generation, size),
+                                        expected_diff=fingerprint)
+            except ReviewUnavailable as exc:
+                validate()
+                scan = observe(revision, patch)
+                if _review_state(scan) == "new":
+                    return dict(result, action="WAIT", reason=str(exc))
+            else:
+                result["dispatch"] = dispatch["action"]
+                scan = observe(revision, patch)
     validate()
     state = _review_state(scan)
+    attempts = scan.get("attempts") if isinstance(scan, dict) else None
     return dict(result, action="reconcile" if state == "new" else state,
-                units=[x["unit"] for x in scan["attempts"] if x.get("unit")])
+                units=[x["unit"] for x in attempts if isinstance(x, dict) and x.get("unit")]
+                if isinstance(attempts, list) else [])

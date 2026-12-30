@@ -42,7 +42,7 @@ class Revision:
         repo = Path.home() / "repos" / name
         path = Path(run["workspace_path"])
         if not (status["journal_available"] is True and status["run_id"] == self.run
-                and coordination["status"] == "coordinated"
+                and coordination["status"] == "coordinated" and coordination.get("blocking") is False
                 and execution["actively_bound"] is True and execution["run_id"] == self.run
                 and execution["external_binding"]["present"] is False
                 and run["state"] == "assigned" and run["worker_id"] == "grabowski-primary"
@@ -55,7 +55,7 @@ class Revision:
                 and path == repo.parent / ".bureau-worktrees" / self.run
                 and path.resolve(strict=True) == path):
             raise ValueError("no live exclusive interactive assignment")
-        if not (pull["number"] == self.pr and pull["state"] == "open" and pull["draft"] is False
+        if not (type(pull["number"]) is int and pull["number"] == self.pr and pull["state"] == "open" and pull["draft"] is False
                 and pull["head"]["repo"]["full_name"] == self.repo == pull["base"]["repo"]["full_name"]
                 and pull["head"]["ref"] == run["workspace_branch"]
                 and pull["base"]["ref"] == "main" and pull["base"]["sha"] == self.base
@@ -74,10 +74,8 @@ def _reviewer(catalog, author, qualification):
     if not (catalog["validation"]["valid"] is True and catalog["state_status"] == "current"
             and catalog["catalog_fresh"] is True and catalog["state_available"] is True
             and catalog["automatic_execution_authorized"] is True
-            and _zero_policy(catalog["quota_pools"]["claude-pro"])
-            and (pool["status"] == "available" or (qualification and pool["status"] == "unknown"))
-            and type(pool["active_sessions"]) is int and pool["active_sessions"] == 0
-            and type(pool["max_concurrency"]) is int and pool["max_concurrency"] > 0
+            and _free(catalog, "claude-pro", review_harness="claude" if qualification else None)
+            and pool["active_sessions"] == 0
             and picker["status"] == "observed" and picker["account_binding_sha256"]):
         raise ValueError("review requires current subscription and free capacity")
     for family in ([qualification] if qualification else ["opus", "sonnet"]):
@@ -98,6 +96,15 @@ def _reviewer(catalog, author, qualification):
 
 
 _PROVIDERS = {"claude": "anthropic", "codex": "openai"}
+
+
+def _same_checkout(binding, head, fingerprint):
+    observed, digest, dirty = binding
+    return dirty is False and observed == head and digest == fingerprint
+
+
+class ReviewUnavailable(ValueError):
+    """No eligible independent subscription slot before submission."""
 
 
 def _automatic(catalog, plan, author, resolve, selected=None):
@@ -121,7 +128,7 @@ def _automatic(catalog, plan, author, resolve, selected=None):
                 or item["execution_eligible_if_separately_authorized"] is not True
                 or item["review_only"] is not True or not pools):
             continue
-        if not all(_free(catalog, pool) for pool in pools):
+        if not all(_free(catalog, pool, review_harness=harness) for pool in pools):
             continue
         contract = resolve(item["route"])
         if (contract["catalog_sha256"] != plan["catalog_sha256"]
@@ -133,15 +140,21 @@ def _automatic(catalog, plan, author, resolve, selected=None):
                        ("harness", "model", "effort", "quota_pools", "argv_prefix"))):
             raise ValueError("review contract changed")
         return item["route"], contract["argv_prefix"], tuple(pools)
-    raise ValueError("no independent subscription capacity")
+    raise ReviewUnavailable("no independent subscription capacity")
 
 
-def _free(catalog, key):
+def _free(catalog, key, *, review_harness=None):
     pool = catalog["quota_pool_runtime"].get(key)
     if not isinstance(pool, dict) or key not in catalog["quota_pools"]:
         return False
     used, limit = pool["active_sessions"], pool["max_concurrency"]
-    return (_zero_policy(catalog["quota_pools"][key]) and pool["status"] == "available"
+    # Only ordinary local Claude runs produce fresh provider events. Keep
+    # the native account, no-overage and pre-launch admission checks mandatory.
+    unmeasured = (review_harness == "claude" and key == "claude-pro"
+                  and pool["status"] == "unknown"
+                  and pool.get("reason") in ("quota_window_expired", "no_current_provider_event"))
+    return (_zero_policy(catalog["quota_pools"][key]) and pool.get("cooldown_until") is None
+            and (pool["status"] == "available" or unmeasured)
             and type(used) is int and type(limit) is int and 0 <= used < limit)
 
 
@@ -160,21 +173,67 @@ def _read_only(prefix):
 _JOB_SECONDS = 900
 _START_SECONDS = 120
 _GRACE_SECONDS = 90
+_REVIEW_SECONDS = _START_SECONDS + _JOB_SECONDS + _GRACE_SECONDS
+
+
+def _launch_window(generation, seconds):
+    return (isinstance(generation, list) and len(generation) == 1
+            and isinstance(generation[0], dict) and type(generation[0].get("expires_at_unix")) is int
+            and generation[0]["expires_at_unix"] > time.time() + seconds)
 
 
 def _bounded_start(**request):
     # Bound registration even if the native per-revision lock stalls. The
     # operator still owns the durable unit, its timeout and any late receipt.
-    code = """import json, sys
+    code = """import json, sys, time
 from pathlib import Path
 from grabowski_operator_core import grabowski_job_start
 request = json.load(sys.stdin)
 release = Path('/nix/var/nix/profiles/grabowski-operator').resolve(strict=True)
 if Path(sys.executable) != release / 'bin/python3':
     raise ValueError('operator changed')
+assignment = request.pop("_assignment")
+if assignment is not None:
+    from grabowski_bureau_pickup import grabowski_bureau_pickup_status
+    import grabowski_resources
+    expected, generation, margin = assignment
+    run = expected["run_id"]
+    status = grabowski_bureau_pickup_status(run)
+    coord = status["coordination"]
+    lease = coord["lease"]
+    live = coord["run"]
+    execution = status["execution_binding"]
+    binding = request.get("decision_review_binding")
+    if (not callable(getattr(grabowski_resources, "hold_bureau_review_lease", None))
+            or not isinstance(binding, dict) or binding.get("first_attempt_only") is not True
+            or not isinstance(generation, list) or len(generation) != 1
+            or not isinstance(generation[0], dict)
+            or status.get("run_id") != run or status.get("journal_available") is not True
+            or coord.get("status") != "coordinated" or coord.get("blocking") is not False
+            or live.get("state") != "assigned" or live.get("worker_id") != "grabowski-primary"
+            or type(live.get("attempt")) is not int or live["attempt"] < 1
+            or any(not expected.get(k) or live.get(k) != expected[k] for k in (
+                "run_id", "worker_id", "task_id", "attempt", "envelope_sha256",
+                "workspace_path", "workspace_branch"))
+            or request.get("cwd") != live["workspace_path"]
+            or execution.get("run_id") != run or execution.get("worker_id") != live["worker_id"]
+            or execution.get("actively_bound") is not True
+            or execution["external_binding"].get("present") is not False
+            or lease["status"] != "active-bound" or not generation
+            or lease["binding"].get("task_id") != expected["task_id"]
+            or lease["binding"].get("resource_keys") != [generation[0]["resource_key"]]
+            or lease["binding"]["lease_snapshots"] != generation
+            or lease["binding"]["owner_id"] != "bureau-run:" + run
+            or type(lease["binding"].get("min_expires_at_unix")) is not int
+            or lease["binding"]["min_expires_at_unix"] <= time.time() + margin):
+        print(json.dumps({"dispatch_outcome": "not_started", "unit": None}))
+        sys.exit(0)
+    # The operator compares this exact snapshot inside first-order publication.
+    binding["expected_bureau_lease"] = generation[0]
 job = grabowski_job_start(**request)
-print(json.dumps({key: job.get(key) for key in ('dispatch_outcome', 'unit')}))
+print(json.dumps({key: job[key] for key in ('dispatch_outcome', 'unit') if key in job}))
 """
+    request.setdefault("_assignment", None)
     reply = subprocess.run([sys.executable, "-I", "-B", "-c", code], check=True,
                            timeout=_START_SECONDS, input=json.dumps(request),
                            text=True, capture_output=True)
@@ -188,21 +247,30 @@ def _reserved_review(pools, run, preflight, submit, *, wait):
     verified terminal job permits early release after submission.
     """
     from grabowski_operator_core import grabowski_job_status
-    from grabowski_resources import acquire_resources, release_resources
+    from grabowski_resources import acquire_resources, release_resources, _normalize_mutation_lease_snapshots
 
+    if not pools or len(set(pools)) != len(pools) or not all(
+            isinstance(k, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", k) for k in pools):
+        raise ValueError("invalid review pools")
     owner = "review:" + uuid.uuid4().hex
     keys = ["service:coding-agent-pool:" + key for key in sorted(pools)]
-    required = _START_SECONDS + _JOB_SECONDS + _GRACE_SECONDS
+    required = _REVIEW_SECONDS
     lease = acquire_resources(owner, keys, purpose=f"Bound review for {run}", ttl_seconds=required + 120)
+    # Never submit or free anything on a foreign or incomplete generation.
+    snapshots = _normalize_mutation_lease_snapshots(
+        lease["leases"], expected_owner_id=owner, resource_keys=keys)
     expiry = lease["expires_at_unix"]
 
     def release():
         try:
-            release_resources(owner, keys, expected_leases=lease["leases"])
+            release_resources(owner, keys, expected_leases=snapshots)
         except Exception as exc:
             return type(exc).__name__
 
     try:
+        if (lease.get("owner_id") != owner or type(expiry) is not int
+                or expiry != min(row["expires_at_unix"] for row in snapshots)):
+            raise ValueError("invalid review reservation")
         preflight()
         if expiry - time.time() < required:
             raise ValueError("review admission took too long")
@@ -213,6 +281,9 @@ def _reserved_review(pools, run, preflight, submit, *, wait):
             print("review reservation release failed:", error, file=sys.stderr)
         raise
     result = submit()
+    if result["action"] == "not_started":
+        error = release()
+        return dict(result, action="reconcile", release_error=error)
     if result["action"] != "observe":
         return result
     remaining = expiry - time.time() - 15
@@ -266,6 +337,8 @@ def _submit(start, argv, path, binding):
     try:
         job = start(argv=argv, cwd=str(path), runtime_seconds=_JOB_SECONDS,
                     decision_review_binding={**binding, "first_attempt_only": True})
+        if type(job) is dict and job == {"dispatch_outcome": "not_started", "unit": None}:
+            return {"action": "not_started"}
         unit = job["unit"]
         if (job.get("dispatch_outcome") == "started" and isinstance(unit, str)
                 and re.fullmatch(r"grabowski-job-[0-9a-f]{12}", unit)):
@@ -275,7 +348,7 @@ def _submit(start, argv, path, binding):
     return {"action": "reconcile", "error": "invalid acknowledgement"}
 
 
-def _workspace(revision):
+def _workspace(revision, *, registration=None):
     from grabowski_bureau_pickup import grabowski_bureau_pickup_status
 
     pull = json.loads(subprocess.run(
@@ -294,6 +367,11 @@ def _workspace(revision):
     files = pull["changed_files"]
     if type(files) is not int or files < 1:
         raise ValueError("missing PR size")
+    if registration is not None:
+        if type(run.get("attempt")) is not int or run["attempt"] < 1:
+            raise ValueError("invalid review registration attempt")
+        registration.update({k: run[k] for k in ("run_id", "worker_id", "task_id", "attempt",
+                                                  "envelope_sha256", "workspace_path", "workspace_branch")})
     return path, lease["lease_snapshots"], files
 
 
@@ -325,8 +403,10 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
 
     path, generation, files = _bound_workspace(revision, expected_workspace)
     head, fingerprint, dirty = current_binding(path, revision.base)
-    if dirty or head != revision.head or (expected_diff is not None and fingerprint != expected_diff):
+    if dirty is not False or head != revision.head or (expected_diff is not None and fingerprint != expected_diff):
         raise ValueError("review requires a clean exact checkout")
+    if not _launch_window(generation, _REVIEW_SECONDS):
+        raise ReviewUnavailable("assignment too short for a new review")
     route, prefix, account, pools = _select(author, qualify, files)
     prompt = ("Independently review this exact patch for correctness, authority, "
               "cost boundaries, concurrency and recovery. Report concrete introduced "
@@ -345,8 +425,10 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
     if not provenance or provenance["review_route"]["route_id"] != route:
         raise ValueError("selected reviewer differs from native role")
 
+    registration = {}
+
     def preflight():
-        if (_workspace(revision) != (path, generation, files)
+        if (_workspace(revision, registration=registration) != (path, generation, files)
                 or _select(author, qualify, files, route) != (route, prefix, account, pools)
                 or not _read_only(prefix)):
             raise ValueError("assignment or reviewer changed")
@@ -363,11 +445,14 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
                 or tuple(p["pool_id"] for p in admission["quota_pools"]) != pools):
             raise ValueError("native review admission denied")
         _bound_workspace(revision, (path, generation, files))
-        if current_binding(path, revision.base) != (head, fingerprint, False):
+        if not _same_checkout(current_binding(path, revision.base), head, fingerprint):
             raise ValueError("review source changed during admission")
 
+    def register(**request):
+        return _bounded_start(_assignment=(registration, generation, _REVIEW_SECONDS), **request)
+
     result = _reserved_review(pools, revision.run, preflight,
-                              lambda: _submit(_bounded_start, argv, path, binding), wait=wait)
+                              lambda: _submit(register, argv, path, binding), wait=wait)
     return {**result, "binding": binding, "route": route, "run": revision.run}
 
 
