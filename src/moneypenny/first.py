@@ -88,16 +88,17 @@ def _deliver(native, run, handoff, approval):
     """Only Bureau prepares, registers and binds the exact assignment."""
     rid, key = run["run_id"], handoff["request_id"]
     result = dict(run=rid, request=key, action="RECONCILE")
+    initial_expiry = None
     if run["external_state"] is None:
         if (run["state"] != "assigned" or run["external_id"] is not None
                 or run["external_system"] is not None or run["error"] is not None):
             return result
-        native.ready(run, handoff)
+        initial_expiry = native.ready(run, handoff)
     elif (run["external_system"] != SYSTEM or not (run["external_id"]
             or run["external_state"] in ("dispatching", "dispatch-uncertain"))):
         return result
     try:
-        external = native.dispatch_run(run, handoff, approval)
+        external = native.dispatch_run(run, handoff, approval, initial_expiry=initial_expiry)
         row = native.store.run(rid)
         if (not isinstance(external, str) or not external or row["external_system"] != SYSTEM
                 or row["external_id"] != external or row["dispatch_request_id"] != key

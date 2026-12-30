@@ -72,7 +72,8 @@ class FirstPickup(TestCase):
                          expected_task_state="ready", expected_task_spec_sha256="f" * 64, attempt=1))
         self.assertNotIn("registry_root", request)
         self.assertEqual(request["task_id"], "TASK")
-        self.n.dispatch_run.assert_called_once_with(self.run, self.handoff, approval)
+        self.n.dispatch_run.assert_called_once_with(self.run, self.handoff, approval,
+                                                    initial_expiry=self.n.ready.return_value)
         self.n.store.prepare_dispatch.assert_not_called()
         self.n.adapter.dispatch.assert_not_called()
         self.n.store.bind.assert_not_called()
@@ -234,8 +235,15 @@ class FirstPickup(TestCase):
             kw["validate_prepared"]()
             raise ValueError("prepare aborted")
         send.side_effect = prepare
-        with self.assertRaisesRegex(ValueError, "prepare aborted"):
-            native.dispatch_run(self.run, self.handoff, approval)
+        # At time 100 a lease expiring at 581 is still admissible. A
+        # one-second delay before registration consumes that last second.
+        with patch("moneypenny.native.time.time", return_value=100) as clock:
+            with self.assertRaisesRegex(ValueError, "prepare aborted"):
+                native.dispatch_run(self.run, self.handoff, approval, initial_expiry=581)
+            clock.return_value = 101
+            for expiry in (581, None, True, 582.0):
+                with self.subTest(expiry=expiry), self.assertRaisesRegex(ValueError, "remaining executor lease"):
+                    native.dispatch_run(self.run, self.handoff, approval, initial_expiry=expiry)
         native.workspace.assert_not_called()
         native._store.mark_dispatch_uncertain.assert_not_called()
         native.adapter.dispatch.assert_not_called()
@@ -332,4 +340,4 @@ class FirstPickup(TestCase):
                 with self.subTest(expiry=expiry), self.assertRaises(ValueError):
                     native.ready(self.run, self.handoff)
             binding["min_expires_at_unix"] = 581
-            native.ready(self.run, self.handoff)
+            self.assertEqual(native.ready(self.run, self.handoff), 581)

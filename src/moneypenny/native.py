@@ -219,8 +219,9 @@ class Native:
                 or type(binding.get("min_expires_at_unix")) is not int
                 or binding["min_expires_at_unix"] <= time.time() + handoff["runtime_seconds"] + 300):
             raise ValueError("executor lease not current")
+        return binding["min_expires_at_unix"]
 
-    def dispatch_run(self, run, handoff, approval):
+    def dispatch_run(self, run, handoff, approval, *, initial_expiry=None):
         """Use Bureau's single dispatch transaction, including recovery."""
         rid = run["run_id"]
         dispatcher = self.v2.Dispatcher(
@@ -265,10 +266,16 @@ class Native:
                     "host", "cwd", "argv", "runtime_seconds", "cpu_weight", "io_weight",
                     "memory_max_bytes", "resume_policy", "resource_keys")}
                 rows = self.p.prepared_task_leases(rid, identity, execution)
-                if (not rows or any(type(row.get("expires_at_unix")) is not int
-                        or row["expires_at_unix"] <= time.time() + handoff["runtime_seconds"] + 300
-                        for row in rows)):
-                    raise ValueError("insufficient remaining executor lease")
+                expiries = [row.get("expires_at_unix") for row in rows]
+            elif run["external_state"] is None:
+                # The read-only connection cannot see the uncommitted prepare.
+                # Recheck the original admission deadline locally under the lock.
+                expiries = [initial_expiry]
+            else:
+                raise ValueError("not eligible for registration")
+            deadline = time.time() + handoff["runtime_seconds"] + 300
+            if not expiries or any(type(expiry) is not int or expiry <= deadline for expiry in expiries):
+                raise ValueError("insufficient remaining executor lease")
 
         def receipt(external, actual):
             if actual != handoff or self.adapter.recover(handoff["request_id"]) != external:
