@@ -339,13 +339,17 @@ class ReviewTest(unittest.TestCase):
         core.grabowski_job_start.return_value = dict(dispatch_outcome="started", unit="job")
         with patch("moneypenny.review.subprocess.run", side_effect=TimeoutError) as proc:
             with self.assertRaises(TimeoutError):
-                _bounded_start(cwd="/test", _assignment=(expected, generation, _REVIEW_SECONDS))
+                _bounded_start(cwd="/test", decision_review_binding={"first_attempt_only": True},
+                               _assignment=(expected, generation, _REVIEW_SECONDS))
         code = proc.call_args.args[0][-1]
         release = Path(sys.executable).parent.parent
 
+        resources = Mock()
+
         def invoke():
             output = io.StringIO()
-            with patch.dict(sys.modules, grabowski_bureau_pickup=pickup, grabowski_operator_core=core), \
+            with patch.dict(sys.modules, grabowski_bureau_pickup=pickup, grabowski_operator_core=core,
+                            grabowski_resources=resources), \
                     patch("sys.stdin", io.StringIO(proc.call_args.kwargs["input"])), \
                     patch("sys.stdout", output), patch("time.time", return_value=100), \
                     patch("pathlib.Path.resolve", return_value=release), \
@@ -372,9 +376,12 @@ class ReviewTest(unittest.TestCase):
                             (status["execution_binding"], dict(actively_bound=False))]:
             with patch.dict(obj, change):
                 self.assertEqual(invoke(), {"dispatch_outcome": "not_started", "unit": None})
+        with patch.object(resources, "hold_bureau_review_lease", None):
+            self.assertEqual(invoke(), {"dispatch_outcome": "not_started", "unit": None})
         core.grabowski_job_start.assert_not_called()
         self.assertEqual(invoke(), {"dispatch_outcome": "started", "unit": "job"})
-        core.grabowski_job_start.assert_called_once_with(cwd="/test")
+        core.grabowski_job_start.assert_called_once_with(
+            cwd="/test", decision_review_binding={"first_attempt_only": True, "expected_bureau_lease": generation[0]})
         core.grabowski_job_start.return_value = {"dispatch_outcome": "not_started"}
         self.assertEqual(invoke(), {"dispatch_outcome": "not_started"})
 

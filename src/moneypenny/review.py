@@ -190,6 +190,7 @@ if Path(sys.executable) != release / 'bin/python3':
 assignment = request.pop("_assignment")
 if assignment is not None:
     from grabowski_bureau_pickup import grabowski_bureau_pickup_status
+    import grabowski_resources
     expected, generation, margin = assignment
     run = expected["run_id"]
     status = grabowski_bureau_pickup_status(run)
@@ -197,7 +198,12 @@ if assignment is not None:
     lease = coord["lease"]
     live = coord["run"]
     execution = status["execution_binding"]
-    if (status.get("run_id") != run or status.get("journal_available") is not True
+    binding = request.get("decision_review_binding")
+    if (not callable(getattr(grabowski_resources, "hold_bureau_review_lease", None))
+            or not isinstance(binding, dict) or binding.get("first_attempt_only") is not True
+            or not isinstance(generation, list) or len(generation) != 1
+            or not isinstance(generation[0], dict)
+            or status.get("run_id") != run or status.get("journal_available") is not True
             or coord.get("status") != "coordinated" or coord.get("blocking") is not False
             or live.get("state") != "assigned" or live.get("worker_id") != "grabowski-primary"
             or type(live.get("attempt")) is not int or live["attempt"] < 1
@@ -217,6 +223,8 @@ if assignment is not None:
             or lease["binding"]["min_expires_at_unix"] <= time.time() + margin):
         print(json.dumps({"dispatch_outcome": "not_started", "unit": None}))
         sys.exit(0)
+    # The operator compares this exact snapshot inside first-order publication.
+    binding["expected_bureau_lease"] = generation[0]
 job = grabowski_job_start(**request)
 print(json.dumps({key: job[key] for key in ('dispatch_outcome', 'unit') if key in job}))
 """
