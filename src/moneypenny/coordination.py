@@ -166,6 +166,7 @@ def _plan(revision, path, validate):
         paths = [p.decode("ascii") for p in paths]
         if "src/moneypenny/review.py" not in paths:
             paths.append("src/moneypenny/review.py")
+        validate()
         try:
             # Only the included ChatGPT CLI. There is no metered API budget.
             native.grabowski_agent_competition_start(
@@ -218,7 +219,7 @@ def _patch(path, revision):
     return github_pr_diff_identity_sha256(committed_diff(path, revision.base, revision.head))
 
 
-def coordinate(revision: Revision, *, expected_generation=None):
+def coordinate(revision: Revision):
     """Trusted local wake. The operator attests OpenAI authorship on entry."""
     _require_operator_release()
     from grabowski_agent_role import current_binding
@@ -226,8 +227,6 @@ def coordinate(revision: Revision, *, expected_generation=None):
     if revision.repo != "heimgewebe/moneypenny":
         raise ValueError("unsupported repository")
     path, generation, size = _workspace(revision)
-    if expected_generation is not None and generation != expected_generation:
-        raise ValueError("assignment changed before pickup")
     head, fingerprint, dirty = current_binding(path, revision.base)
     if dirty or head != revision.head:
         raise ValueError("unbound source")

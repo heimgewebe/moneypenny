@@ -59,6 +59,26 @@ class TestUptake(unittest.TestCase):
                 u.uptake(work)
         send.assert_not_called()
 
+    @patch.object(u.time, "time", return_value=100)
+    @patch.object(u.Revision, "checkout", return_value="verified")
+    def test_handoff_rechecks_freshness_and_owner(self, checkout, clock):
+        s = status()
+        s["coordination"]["lease"]["binding"]["lease_snapshots"][0]["expires_at_unix"] = 131
+        revision = work.select([pr], branch, head, base)
+        guarded = u._delegated(work, revision, branch, work.generation(s))
+        self.assertEqual(vars(guarded), vars(revision))
+        self.assertEqual(guarded.checkout(s, pr), "verified")
+        clock.return_value = 101
+        with self.assertRaises(ValueError):
+            guarded.checkout(s, pr)
+        clock.return_value = 100
+        with self.assertRaises(ValueError):
+            guarded.checkout(s, dict(pr, user={"id": 43}))
+        s["coordination"]["run"]["worker_id"] = "other"
+        with self.assertRaises(ValueError):
+            guarded.checkout(s, pr)
+        checkout.assert_called_once()
+
     def test_pr(self):
         for rows in ([pr, pr], [dict(pr, user={"id": 17})],
                      [dict(pr, head=dict(pr["head"], repo={"full_name": "fork/penny"}))]):
@@ -77,8 +97,8 @@ class TestUptake(unittest.TestCase):
         read.side_effect = [before, after]
         api.side_effect = [{"id": 42}, [pr]]
         u.uptake(work)
-        send.assert_called_once_with(work.select([pr], branch, head, base),
-                                     expected_generation=work.generation(before))
+        send.assert_called_once()
+        self.assertEqual(vars(send.call_args.args[0]), vars(work.select([pr], branch, head, base)))
         send.reset_mock()
         after["coordination"]["lease"]["binding"]["lease_snapshots"][0]["updated_at_unix"] = 2
         read.side_effect = [before, after]

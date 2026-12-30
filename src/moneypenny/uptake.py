@@ -127,6 +127,20 @@ def _local(work, branch):
     return None
 
 
+def _delegated(work, revision, branch, generation):
+    # Every _workspace read, including the final first_review preflight,
+    # goes through checkout. Keep the grant out of vars(revision) so that
+    # a manual wake and a timer wake use the same native request identity.
+    class DelegatedRevision(Revision):
+        def checkout(self, status, pull):
+            if (work.assignment(status) != branch or work.generation(status) != generation
+                    or pull["user"]["id"] != work.account):
+                raise ValueError("delegation changed during coordination")
+            return super().checkout(status, pull)
+
+    return DelegatedRevision(**vars(revision))
+
+
 def uptake(work: OpenAIWork):
     """Use the existing claim. Never refresh an idle owner's heartbeat."""
     _require_operator_release()
@@ -150,4 +164,4 @@ def uptake(work: OpenAIWork):
         raise ValueError("assignment changed during discovery")
     # coordinate performs the full exact PR, lease, journal and model
     # admission checks. A stale or concurrent wake has no alternate path.
-    return coordinate(revision, expected_generation=generation)
+    return coordinate(_delegated(work, revision, branch, generation))
