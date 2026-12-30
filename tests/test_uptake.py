@@ -49,8 +49,19 @@ class TestUptake(unittest.TestCase):
         with patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kw: path), \
                 patch.object(u.subprocess, "run", side_effect=fake_git):
             hidden = "not-in-main"
-            with self.assertRaises(u._LocalHold):
-                u._local(work, branch)
+            repo = {"full_name": "heimgewebe/moneypenny"}
+            row = dict(state="closed", merged_at="2026-12-30T11:28:43Z", merge_commit_sha="main",
+                       base=dict(ref="main", repo=repo), head=dict(sha="first", repo=repo))
+            with patch.object(u, "_api", return_value=[row]) as api:
+                self.assertEqual(u._local(work, branch), ("tip", "main"))
+                api.assert_called_once_with("repos/heimgewebe/moneypenny/commits/main/pulls")
+                for change in (dict(merged_at=None), dict(merge_commit_sha="foreign"),
+                               dict(head=dict(sha="hidden", repo=repo)), dict(base=dict(ref="side", repo=repo))):
+                    with patch.dict(row, change), self.assertRaises(u._LocalHold):
+                        u._local(work, branch)
+                api.side_effect = OSError("no proof")
+                with self.assertRaises(u._LocalHold):
+                    u._local(work, branch)
             hidden = ""
             self.assertEqual(u._local(work, branch), ("tip", "main"))
 

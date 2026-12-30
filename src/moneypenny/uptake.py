@@ -101,6 +101,20 @@ class _LocalHold(ValueError):
     """The checkout is changing or its delegation is not established."""
 
 
+def _integrated_head(first, base):
+    # A squash does not preserve ancestry. Require the exact merged head,
+    # destination and resulting commit from the canonical repository.
+    try:
+        pulls = _api(f"repos/{_REPO}/commits/{base}/pulls")
+        return isinstance(pulls, list) and any(
+            row["state"] == "closed" and bool(row["merged_at"])
+            and row["base"]["ref"] == "main" and row["base"]["repo"]["full_name"] == _REPO
+            and row["merge_commit_sha"] == base and row["head"]["sha"] == first
+            and row["head"]["repo"]["full_name"] == _REPO for row in pulls)
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def _local(work, branch):
     path = Path.home() / "repos/.bureau-worktrees" / work.run
     if path.resolve(strict=True) != path:
@@ -128,8 +142,11 @@ def _local(work, branch):
         parents = git("show", "-s", "--format=%P", current).split()
         if len(parents) == 2 and parents[1] == base:
             # Equal trees alone say nothing about discarded first-parent commits.
-            if (git("rev-parse", current + "^{tree}") == git("rev-parse", base + "^{tree}")
-                    and not git("rev-list", "--max-count=1", parents[0], "--not", base)):
+            tree = git("rev-parse", base + "^{tree}")
+            if (git("rev-parse", current + "^{tree}") == tree
+                    and (not git("rev-list", "--max-count=1", parents[0], "--not", base)
+                         or (git("rev-parse", parents[0] + "^{tree}") == tree
+                             and _integrated_head(parents[0], base)))):
                 return head, base
             raise _LocalHold("merge contains undelegated changes")
         if (len(parents) != 1 or git("show", "-s",
