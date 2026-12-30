@@ -144,6 +144,16 @@ def _binding(native, scope, grant, rid):
     return st, spec, path, plan["baseline_commit"]
 
 
+def _authority(native, scope, spec):
+    # Check the supported guarded Bureau interface and the resolved registry
+    # resources. A dispatch_run attribute alone is insufficient on version skew.
+    digest, keys, capabilities, workspace = native.contract(spec)
+    if (keys != ["repo:"+str(scope.root)] or workspace is not True
+            or not set(capabilities) <= set(CAPS) or not scope.permits(spec)):
+        raise ValueError("unapproved native interactive contract")
+    return digest
+
+
 def _generation(native, scope, grant, bound):
     st, _, path, head = bound
     co = st["coordination"]
@@ -167,6 +177,7 @@ def _generation(native, scope, grant, bound):
         raise ValueError("task changed after pickup")
     native.workspace(run)
     return snapshot
+
 
 def _admission(path, independent, count):
     if not independent:
@@ -261,6 +272,8 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False):
             live = _binding(native, scope, grant, rid)
             if live[1:] != bound[1:]:
                 raise ValueError("changed assignment")
+            if _authority(native, scope, spec) != live[0]["coordination"]["run"]["task_sha256"]:
+                raise ValueError("changed native task")
             snapshot = _generation(native, scope, grant, live)
             keys = agent._competition_task_resource_keys(identifier, dict(
                 repository=str(path), expected_head=head, task_sha256=digest, provider=provider, mode=mode))
@@ -300,6 +313,10 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False):
             or status["task"]["task_id"] != manifest["task_id"]
             or budget["requested_max_usd"] != 0 or budget["paid_execution_authorized"] is not False
             or budget["cost_basis"] != "catalog-zero-marginal-route"
+            # The runner operates in an isolated provider workspace. Only a
+            # validated v3 read-only proposal may cross into the contrast step.
+            or receipt["schema_version"] != 3 or receipt["provider_cwd_kind"] != "isolated_provider_workspace"
+            or receipt["automatic_apply"] is not False or receipt["automatic_commit"] is not False
             or candidate["receipt_sha256"] != receipt["receipt_sha256"]
             or candidate["competition_id"] != identifier or not re.fullmatch("[0-9a-f]{64}", receipt["receipt_sha256"])
             or any(candidate["route_evidence"][k] != contract[k] for k in (
@@ -332,19 +349,19 @@ def cycle(native, scope):
                     or not callable(getattr(c, "_planner_contract", None))
                     or not callable(getattr(review, "_grok_account", None))):
                 return dict(action="WAIT", reason="operator or coordination release unavailable")
-            native._effect()
+            spec = native.spec(grant, historical=False)
+            _authority(native, scope, spec)
             if not _admission(scope.root, False, len(scope.files)):
                 return dict(action="WAIT", reason="no included agent available")
-            # A grant cannot turn a path-scoped or noninteractive task into a repo claim.
-            spec = native.spec(grant, historical=False)
-            if not scope.permits(spec):
-                return dict(action="WAIT", reason="scope changed")
             # Verify committed context before consuming a claim. Agent
             # registration repeats this for the actual checkout baseline.
             base = native.v2._git(scope.root, "rev-parse", "origin/main").stdout.strip()
             agent._context(scope.root, base, list(scope.files), list(scope.files), [])
             req = _request(scope, grant, native.observe(grant.task))
             native.verify()
+            # Grabowski commits the intent through Bureau, which excludes
+            # any other active run for WORKER in the same write transaction,
+            # even for two different tasks with worktree isolation.
             answer = native.pickup(req)
             if (answer.get("kind") != "grabowski_bureau_pickup" or answer.get("status") != "claimed"
                     or answer.get("task_id") != grant.task or not answer.get("run_id")):

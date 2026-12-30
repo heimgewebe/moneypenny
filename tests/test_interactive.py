@@ -29,6 +29,7 @@ class Interaction(unittest.TestCase):
                                         grabowski_resources=["repo:"+str(self.scope.root)]),
                          required_capabilities=["git"])
         n.spec.return_value = self.spec
+        n.contract.return_value = ("h", ["repo:"+str(self.scope.root)], ["git"], True)
         self.obs = Observation("A-1", "ok", "f"*64, 3, "a"*64, "ready", None, None, None, 10)
         n.observe.return_value = self.obs
 
@@ -49,6 +50,20 @@ class Interaction(unittest.TestCase):
             self.n.observe.return_value = Observation(**dict(vars(self.obs), **extra))
             self.assertEqual(i._select(self.n, self.scope), (None, None))
         self.n.pickup.assert_not_called()
+
+    def test_no_pickup_with_partial_bureau_upgrade_or_foreign_resource(self):
+        with patch.dict(sys.modules, grabowski_agent_competition=Mock()), \
+                patch.object(i.c, "_planner_contract", create=True), \
+                patch.object(i.review, "_grok_account", create=True), \
+                patch.object(i, "_admission") as admission:
+            self.n.contract.side_effect = [ValueError("old dispatcher"),
+                ("h", ["repo:foreign"], ["git"], True),
+                ("h", ["repo:"+str(self.scope.root)], ["foreign"], True),
+                ("h", ["repo:"+str(self.scope.root)], ["git"], False)]
+            for _ in range(4):
+                self.assertEqual(i.cycle(self.n,self.scope)["action"], "RECONCILE")
+            admission.assert_not_called()
+            self.n.pickup.assert_not_called()
 
     def test_operator_scope(self):
         for extra in (dict(files=["../README.md"]), dict(repo="../repo"), dict(tasks=self.raw["tasks"]*2),
@@ -95,7 +110,7 @@ class Interaction(unittest.TestCase):
         agent.tasks.resources.require_bureau_competition_lease.return_value = nullcontext()
         agent.grabowski_agent_competition_start.side_effect = TimeoutError
         agent.grabowski_agent_competition_status.return_value = dict(lifecycle_state="task_start_outcome_unknown")
-        bound = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
+        bound = (dict(run_id="rid", coordination=dict(run=dict(task_sha256="h", envelope_sha256="c"*64))),
                  self.spec, Path("/repo"), "d"*40)
         with patch.dict(sys.modules, grabowski_agent_competition=agent), \
                 patch.object(i, "_binding", return_value=bound), patch.object(i, "_generation"), \
@@ -113,13 +128,15 @@ class Interaction(unittest.TestCase):
 
     def test_receipt_bound_independent_followup(self):
         agent = Mock()
-        bound = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
+        bound = (dict(run_id="rid", coordination=dict(run=dict(task_sha256="h", envelope_sha256="c"*64))),
                  self.spec, Path("/repo"), "d"*40)
         records, packets, receipts = {}, {}, {}
         def lookup(provider, mode, digest, req):
             route = dict(route_id=provider+"-high", model=provider, catalog_sha256="e"*64,
                          route_contract_sha256="f"*64, quota_pools=[provider])
-            receipt = dict(receipt_sha256=("a" if provider=="codex" else "b")*64, candidate=dict(patch="diff"))
+            receipt = dict(schema_version=3, provider_cwd_kind="isolated_provider_workspace",
+                           automatic_apply=False, automatic_commit=False,
+                           receipt_sha256=("a" if provider=="codex" else "b")*64, candidate=dict(patch="diff"))
             receipts[provider] = receipt
             candidate = dict(competition_id=provider, receipt_sha256=receipt["receipt_sha256"],
                              route_evidence=route, patch_available=True, patch_applies=True,
@@ -147,7 +164,12 @@ class Interaction(unittest.TestCase):
             self.assertEqual(result["source_receipt"], "a"*64)
             self.assertEqual(result["receipt"], "b"*64)
             agent.grabowski_agent_competition_start.assert_not_called()
-            agent._receipt.side_effect = lambda *args: dict(receipt_sha256="9"*64)
+            for changed in (dict(schema_version=2),dict(provider_cwd_kind="repository"),
+                            dict(automatic_apply=True),dict(automatic_commit=True)):
+                agent._receipt.side_effect = lambda key, manifest: dict(receipts[key], **changed)
+                with self.assertRaises(ValueError):
+                    i._stage(self.n,self.scope,self.g,bound)
+            agent._receipt.side_effect = lambda key, manifest: dict(receipts[key], receipt_sha256="9"*64)
             with self.assertRaises(ValueError):
                 i._stage(self.n,self.scope,self.g,bound)
 
