@@ -1,0 +1,171 @@
+import json
+from hashlib import sha256
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, MagicMock, patch
+from contextlib import nullcontext
+
+from moneypenny import interactive as i
+from moneypenny.bureau import Observation
+
+
+class Interaction(unittest.TestCase):
+    def setUp(self):
+        self.raw = dict(repo="example", files=["docs/intro.md"],
+                        tasks=[["A-1", 3, "a"*64, 10], ["B-1", 2, "b"*64, 1]])
+        self.scope = i.Scope.parse(json.dumps(self.raw))
+        self.g, self.second = self.scope.grants
+        self.n = n = MagicMock()
+        n.reader.active_runs.return_value = []
+        self.rows = [dict(task_id=g.task, eligible=True, effective_state="ready",
+                          claim_reasons=[], claim_resources=["repo.example"])
+                     for g in (self.g, self.second)]
+        n.client.full.return_value = dict(result=self.rows)
+        self.spec = dict(title="Read the contract", goal="Fix the example", acceptance=[dict(assertion="works")],
+                         claims=[dict(resource="repo.example", mode="write", isolation="worktree")],
+                         execution=dict(mode="interactive-agent", policy="autonomous",
+                                        working_repository=str(self.scope.root),
+                                        grabowski_resources=["repo:"+str(self.scope.root)]),
+                         required_capabilities=["git"])
+        n.spec.return_value = self.spec
+        self.obs = Observation("A-1", "ok", "f"*64, 3, "a"*64, "ready", None, None, None, 10)
+        n.observe.return_value = self.obs
+
+    def test_exact_snapshot_and_foreign_work(self):
+        self.assertEqual(i._select(self.n, self.scope), (self.g, None))
+        self.assertIn("--live-pr", self.n.client.full.call_args.args)
+        req = i._request(self.scope, self.g, self.obs)
+        self.assertEqual(req["expected_claim"], dict(expected_task_revision=3, attempt=10,
+                         expected_task_state="ready", expected_task_spec_sha256="a"*64))
+        self.assertEqual(req["kind"], "interactive-agent")
+        self.assertTrue(req["create_workspace"])
+        for extra in (dict(eligible=False), dict(claim_reasons=["dependency"]),
+                      dict(claim_resources=["repo.unrelated"])):
+            with patch.dict(self.rows[0], extra):
+                self.assertEqual(i._select(self.n, self.scope), (None, None))
+        for extra in (dict(spec_revision=4), dict(spec_sha256="c"*64), dict(active_run_id="other"),
+                      dict(status_state="verified"), dict(next_claim_attempt=11)):
+            self.n.observe.return_value = Observation(**dict(vars(self.obs), **extra))
+            self.assertEqual(i._select(self.n, self.scope), (None, None))
+        self.n.pickup.assert_not_called()
+
+    def test_operator_scope(self):
+        for extra in (dict(files=["../README.md"]), dict(repo="../repo"), dict(tasks=self.raw["tasks"]*2),
+                      dict(tasks=[]), dict(provider="model")):
+            with self.assertRaises(ValueError):
+                i.Scope.parse(json.dumps(dict(self.raw, **extra)))
+        for extra in (dict(policy="review-before-effect"), dict(argv=["true"]),
+                      dict(mode="manual"), dict(grabowski_resources=["host:heim-pc"])):
+            with patch.dict(self.spec["execution"], extra):
+                self.assertFalse(self.scope.permits(self.spec))
+
+    def test_recover_before_new_work(self):
+        row = dict(task_id="A-1", worker_id=i.WORKER, attempt=10, run_id="run")
+        self.n.reader.active_runs.return_value = [row]
+        with patch.object(i, "_binding", return_value="bound"), patch.object(i, "_stage") as stage:
+            i.cycle(self.n, self.scope)
+            stage.assert_called_once_with(self.n, self.scope, self.g, "bound")
+        self.n.client.full.assert_not_called()
+        self.n.pickup.assert_not_called()
+        self.n.reader.active_runs.return_value = [row, row]
+        with self.assertRaises(ValueError):
+            i._select(self.n, self.scope)
+
+    def test_lost_pickup_response_reopens_original(self):
+        def lost(request):
+            self.n.reader.active_runs.return_value = [dict(task_id="A-1", worker_id=i.WORKER,
+                                                          attempt=10, run_id="original")]
+            raise TimeoutError
+        self.n.pickup.side_effect = lost
+        with patch.dict(sys.modules, grabowski_agent_competition=Mock()), \
+                patch.object(i.c, "_planner_contract", create=True), \
+                patch.object(i.review, "_grok_account", create=True), \
+                patch.object(i, "_admission", return_value={"route_id": "route"}), \
+                patch.object(i, "_binding"), patch.object(i, "_stage", return_value={"action":"RECONCILE"}):
+            self.assertEqual(i.cycle(self.n, self.scope)["error"], "TimeoutError")
+            self.assertEqual(i.cycle(self.n, self.scope)["action"], "RECONCILE")
+            self.n.pickup.assert_called_once()
+
+    def test_response_loss_after_reservation_cannot_resubmit(self):
+        agent = Mock()
+        agent._competition_id.return_value = "one"
+        agent._competition_dir.return_value.lstat.side_effect = [FileNotFoundError(), FileNotFoundError(), None, None]
+        agent.operator._redact.side_effect = lambda value: value
+        agent.tasks.resources.require_bureau_competition_lease.return_value = nullcontext()
+        agent.grabowski_agent_competition_start.side_effect = TimeoutError
+        agent.grabowski_agent_competition_status.return_value = dict(lifecycle_state="task_start_outcome_unknown")
+        bound = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
+                 self.spec, Path("/repo"), "d"*40)
+        with patch.dict(sys.modules, grabowski_agent_competition=agent), \
+                patch.object(i, "_binding", return_value=bound), patch.object(i, "_generation"), \
+                patch.object(i, "_admission", return_value={"route_id":"approved", "quota_pools":["openai-agentic"]}) as admit, \
+                patch.object(i.review, "_reserved_review", side_effect=lambda p,r,f,s,wait: (f(),s())), \
+                patch.object(i.c, "_admission_summary", create=True, return_value="verified"), \
+                patch.object(i.c, "_refused", create=True, return_value=False):
+            with self.assertRaises(TimeoutError):
+                i._stage(self.n, self.scope, self.g, bound)
+            for _ in range(2):
+                result = i._stage(self.n, self.scope, self.g, bound)
+                self.assertEqual(result["action"], "RECONCILE")
+            agent.grabowski_agent_competition_start.assert_called_once()
+            self.assertEqual(admit.call_count, 2)
+
+    def test_receipt_bound_independent_followup(self):
+        agent = Mock()
+        bound = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
+                 self.spec, Path("/repo"), "d"*40)
+        records, packets, receipts = {}, {}, {}
+        def lookup(provider, mode, digest, req):
+            route = dict(route_id=provider+"-high", model=provider, catalog_sha256="e"*64,
+                         route_contract_sha256="f"*64, quota_pools=[provider])
+            receipt = dict(receipt_sha256=("a" if provider=="codex" else "b")*64, candidate=dict(patch="diff"))
+            receipts[provider] = receipt
+            candidate = dict(competition_id=provider, receipt_sha256=receipt["receipt_sha256"],
+                             route_evidence=route, patch_available=True, patch_applies=True,
+                             patch_sha256=sha256(b"diff").hexdigest())
+            records[provider] = dict(competition_id=provider, request_id=req, provider=provider,
+                task_sha256=digest, expected_head="d"*40, repository="/repo", mode=mode,
+                task=dict(state="completed", attempt=1, task_id="native"), task_id="native",
+                route_contract=route, packet_sha256="f"*64, authority="advisory_only",
+                automatic_apply=False, receipt_present=True, candidate_ready=True, candidate=candidate,
+                budget_contract=dict(requested_max_usd=0, paid_execution_authorized=False,
+                                     cost_basis="catalog-zero-marginal-route"))
+            packets[provider] = dict(packet_sha256="f"*64, allowed_paths=["docs/intro.md"],
+                primary_summary="verified"+('\n"diff"' if provider=="grok" else ""))
+            return provider
+        agent._competition_id.side_effect = lookup
+        agent._receipt.side_effect = lambda key, manifest: receipts[key]
+        agent._validated_manifest.side_effect = records.__getitem__
+        agent._validated_packet.side_effect = packets.__getitem__
+        agent.grabowski_agent_competition_status.side_effect = records.__getitem__
+        with patch.dict(sys.modules, grabowski_agent_competition=agent), patch.object(i,"_contract"), \
+                patch.object(i.c, "_admission_summary", create=True, return_value="verified"), \
+                patch.object(i.c, "_refused", create=True, return_value=False):
+            result = i._stage(self.n,self.scope,self.g,bound)
+            self.assertEqual(result["action"], "OPERATOR_REVIEW")
+            self.assertEqual(result["source_receipt"], "a"*64)
+            self.assertEqual(result["receipt"], "b"*64)
+            agent.grabowski_agent_competition_start.assert_not_called()
+            agent._receipt.side_effect = lambda *args: dict(receipt_sha256="9"*64)
+            with self.assertRaises(ValueError):
+                i._stage(self.n,self.scope,self.g,bound)
+
+    def test_service_is_the_only_delegating_caller(self):
+        import os
+        from moneypenny import uptake
+        root = Path("/run/user") / str(os.getuid()) / "credentials/moneypenny-uptake.service"
+        group = "0::/user.slice/app.slice/moneypenny-uptake.service"
+        grant = json.dumps(self.raw)
+        info = Mock(st_uid=os.getuid(), st_mode=0o100400, st_size=len(grant))
+        with patch.object(uptake, "_require_operator_release"), \
+                patch("moneypenny.native.Native", return_value=self.n), \
+                patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(root)), \
+                patch.object(Path, "resolve", return_value=root), patch.object(Path, "lstat", return_value=info), \
+                patch.object(Path, "read_text", side_effect=[group, grant, group, grant]), \
+                patch.object(i, "cycle") as cycle:
+            with self.assertRaises(ValueError):
+                uptake.uptake(Mock(task="B-1"))
+            cycle.assert_not_called()
+            uptake.uptake(Mock(task="OTHER-1"))
+            cycle.assert_called_once_with(self.n, self.scope)

@@ -161,9 +161,13 @@ def _service_grant():
         return None
     import stat
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o400 or not 1 <= info.st_size <= 256):
+            or stat.S_IMODE(info.st_mode) != 0o400 or not 1 <= info.st_size <= 8192):
         raise ValueError("invalid service credential")
-    fields = source.read_text(encoding="ascii").split()
+    raw = source.read_text(encoding="ascii")
+    if raw.lstrip().startswith("{"):
+        from .interactive import Scope
+        return Scope.parse(raw)
+    fields = raw.split()
     if len(fields) != 4 or any(not re.fullmatch("[1-9][0-9]{0,18}", fields[i]) for i in (1, 3)):
         raise ValueError("invalid local grant")
     return fields
@@ -174,6 +178,12 @@ def uptake(work: OpenAIWork):
     _require_operator_release()
     grant = _service_grant()
     if grant is not None:
+        from .interactive import Scope, cycle as interactive_cycle
+        if isinstance(grant, Scope):
+            from .native import Native
+            if any(g.task == work.task for g in grant.grants):
+                raise ValueError("cannot repurpose the interactive delegation")
+            return interactive_cycle(Native(), grant)
         from .native import cycle
         if grant[0] == work.task:
             raise ValueError("cannot repurpose the interactive delegation")
