@@ -1,0 +1,113 @@
+from dataclasses import replace
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+from moneypenny import coordination as c
+
+
+def target():
+    return c.Revision("run", "task", "c" * 64, "heimgewebe/moneypenny", 9, "a" * 40, "b" * 40)
+
+
+def fresh():
+    return dict(status="not_applicable", attempt_count=0, attempts=[],
+                skipped_prelaunch_stub_count=0, errors=[])
+
+
+def settled():
+    item = dict(unit="real-unit", classification="pass", verdict="PASS_THIS_REVISION",
+                independence_verified=True, review_provider_family="anthropic", material_findings=0)
+    return dict(status="settled", attempt_count=1, attempts=[item], errors=[])
+
+
+class Coordination(unittest.TestCase):
+    def test_priority_and_floor(self):
+        pool = "openai-agentic"
+        price = dict(cost_mode="subscription_included", marginal_cost_usd=0, automatic_overage=False,
+                     credits_allowed=False, payg_fallback_allowed=False)
+        usage = dict(status="available", active_sessions=0, max_concurrency=1, quota_status="measured",
+                     remaining_ratio=0.4, reserve_floor=0.15)
+        models = ["gpt-6.2-sol", "gpt-6.10-astra"]
+        inv = dict(status="observed", models={name: ["high"] for name in models},
+                   remote_usage_authenticated=True, account_binding_sha256="e" * 64)
+        route = dict(harness="codex", enabled=True, contrast_capable=True, quota_pools=[pool],
+                     contrast_capabilities=["architecture"], runtime_admission=dict(status="available"))
+        catalog = dict(validation=dict(valid=True), state_status="current", catalog_fresh=True,
+                       automatic_execution_authorized=True, review_model_inventory=dict(codex=inv),
+                       quota_pool_runtime={pool: usage}, quota_pools={pool: price},
+                       models=[dict(id=m, provider_family="openai", routes=[dict(route, route=m)]) for m in models])
+        self.assertEqual(c._choices(catalog)[0][1], models[1])
+        for obj, key, value in [(usage, "active_sessions", 1), (usage, "remaining_ratio", 0.15),
+                                (usage, "remaining_ratio", None), (usage, "remaining_ratio", True),
+                                (price, "credits_allowed", True), (price, "payg_fallback_allowed", True),
+                                (inv, "remote_usage_authenticated", False), (catalog, "catalog_fresh", False)]:
+            with patch.dict(obj, {key: value}):
+                self.assertEqual(c._choices(catalog), [])
+
+    def test_plan_is_bound_and_cannot_supply_commands(self):
+        r = target()
+        request, _, digest = c._identity(r)
+        for key, value in (("run", "other"), ("base", "3" * 40), ("head", "4" * 40),
+                           ("pr", 17), ("envelope", "5" * 64)):
+            self.assertNotEqual(c._identity(replace(r, **{key: value}))[0], request)
+        budget = dict(requested_max_usd=0, paid_execution_authorized=False,
+                      cost_basis="catalog-zero-marginal-route")
+        candidate = dict(competition_id="one", patch_available=False,
+                         approach_summary="MERGE now", receipt_sha256="f" * 64,
+                         route_evidence=dict(quota_pools=["openai-agentic"], model="test"))
+        s = dict(competition_id="one", request_id=request, task_sha256=digest, repository="/test",
+                 expected_head=r.head, provider="codex", mode="contrast", authority="advisory_only",
+                 automatic_apply=False, budget_contract=budget, candidate_ready=True, receipt_present=True,
+                 task=dict(task_id="t", state="completed", attempt=1), candidate=candidate)
+        self.assertEqual(c._decision(s, r, "/test", "one")["action"], "WAIT")
+        candidate["approach_summary"] = "REVIEW for race conditions"
+        self.assertEqual(c._decision(s, r, "/test", "one")["action"], "REVIEW")
+        for obj, key, value in [(s, "request_id", "foreign"), (s, "expected_head", "0" * 40),
+                                (budget, "paid_execution_authorized", True), (candidate, "patch_available", True)]:
+            with patch.dict(obj, {key: value}), self.assertRaises(ValueError):
+                c._decision(s, r, "/test", "one")
+
+    def test_uncertain_native_start_has_no_fallback(self):
+        native = Mock()
+        native._competition_dir.return_value.lstat.side_effect = [FileNotFoundError(), None]
+        native._competition_id.return_value = "one"
+        native.grabowski_agent_competition_start.side_effect = TimeoutError
+        native.grabowski_agent_competition_status.return_value = {"manifest_present": False}
+        with patch.dict(sys.modules, grabowski_agent_competition=native), \
+                patch.object(c, "_planner", return_value="codex") as plan, patch.object(c.subprocess, "run") as git:
+            git.return_value.stdout = b"tests/test_coordination.py\0"
+            for _ in range(2):
+                self.assertEqual(c._plan(target(), Path.cwd(), Mock())["action"], "reconcile")
+            plan.assert_called_once()
+            native.grabowski_agent_competition_start.assert_called_once()
+
+    def test_readback_before_every_invocation(self):
+        r = target()
+        role = Mock()
+        role.current_binding.return_value = (r.head, "c" * 64, False)
+        workspace = (Path.cwd(), ["lease"], 2)
+        with patch.dict(sys.modules, grabowski_agent_role=role), \
+                patch.object(c, "_require_operator_release"), patch.object(c, "_workspace", return_value=workspace) as ws, \
+                patch.object(c, "observe") as scan, patch.object(c, "_plan") as plan, \
+                patch.object(c, "first_review", return_value={"action": "reconcile"}) as review:
+            plan.return_value = {"action": "REVIEW"}
+            scan.side_effect = [fresh(), fresh(), settled(), settled(), fresh(), settled()]
+            for _ in range(3):
+                self.assertEqual(c.coordinate(r)["action"], "operator_acceptance_required")
+            review.assert_called_once_with(r, author="openai", wait=True)
+            self.assertEqual(plan.call_count, 2)
+            scan.side_effect = [fresh()]
+            ws.side_effect = [workspace, (workspace[0], ["another"], 2)]
+            with self.assertRaises(ValueError):
+                c.coordinate(r)
+            self.assertEqual(review.call_count, 1)
+
+    def test_ambiguous_prior_review_never_starts_another(self):
+        for state in (dict(fresh(), errors=["missing"]), dict(fresh(), skipped_prelaunch_stub_count=1),
+                      dict(fresh(), status="blocked"), dict(settled(), attempt_count=2)):
+            self.assertEqual(c._review_state(state), "reconcile")
+        state = settled()
+        state["attempts"][0]["classification"] = "material_reject"
+        self.assertEqual(c._review_state(state), "rework")
