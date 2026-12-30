@@ -218,7 +218,7 @@ def _patch(path, revision):
     return github_pr_diff_identity_sha256(committed_diff(path, revision.base, revision.head))
 
 
-def coordinate(revision: Revision):
+def coordinate(revision: Revision, *, expected_generation=None):
     """Trusted local wake. The operator attests OpenAI authorship on entry."""
     _require_operator_release()
     from grabowski_agent_role import current_binding
@@ -226,6 +226,8 @@ def coordinate(revision: Revision):
     if revision.repo != "heimgewebe/moneypenny":
         raise ValueError("unsupported repository")
     path, generation, size = _workspace(revision)
+    if expected_generation is not None and generation != expected_generation:
+        raise ValueError("assignment changed before pickup")
     head, fingerprint, dirty = current_binding(path, revision.base)
     if dirty or head != revision.head:
         raise ValueError("unbound source")
