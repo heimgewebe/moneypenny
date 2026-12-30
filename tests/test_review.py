@@ -1,0 +1,140 @@
+import concurrent.futures
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from moneypenny.review import Revision, _require_operator_release, _reviewer, _submit
+
+try:
+    import grabowski_job_origin as origin
+except ImportError:
+    origin = None
+
+
+def allocate(root, binding, lost=False):
+    """Use Grabowski's real cross-process allocation in isolated directories."""
+    def start(**request):
+        native = request["decision_review_binding"].copy()
+        guard = native.pop("first_attempt_only")
+        now = time.time_ns()
+        scope = {"decision_bound_review": native, "started_at_unix_ns": now}
+        origin._allocate_decision_review_order(
+            scope, now // 10**9, order_root=root / "order", jobs_root=root / "jobs",
+            first_review_only=guard)
+        if lost:
+            raise TimeoutError
+        return {"unit": "grabowski-job-123456789abc", "dispatch_outcome": "started"}
+    return _submit(start, [], root, binding)
+
+
+class ReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.target = Revision("run", "task", "a" * 64, "heimgewebe/example", 7, "1" * 40, "2" * 40)
+        self.binding = dict(kind="grabowski_decision_bound_review", schema_version=1,
+                            repo=self.target.repo, pr=7, head_sha=self.target.head,
+                            base_sha=self.target.base, diff_sha256="b" * 64, slot="claude")
+
+    def test_stale_assignment_and_foreign_branch(self):
+        t = self.target
+        with tempfile.TemporaryDirectory() as d, patch.object(Path, "home", return_value=Path(d)):
+            root = Path(d) / "repos"
+            path = root / ".bureau-worktrees/run"
+            path.mkdir(parents=True)
+            run = dict(run_id=t.run, task_id=t.task, workspace_path=str(path), workspace_branch="b",
+                       envelope_sha256=t.envelope, worker_id="grabowski-primary", state="assigned")
+            execution = dict(actively_bound=True, run_id=t.run, external_binding={"present": False})
+            lease = dict(status="active-bound", binding=dict(owner_id="bureau-run:run",
+                         task_id=t.task, resource_keys=["repo:" + str(root / "example")]))
+            status = dict(journal_available=True, run_id=t.run, execution_binding=execution,
+                          coordination=dict(status="coordinated", run=run, lease=lease))
+            pull = dict(number=7, state="open", draft=False,
+                        head=dict(repo={"full_name": t.repo}, ref="b", sha=t.head),
+                        base=dict(repo={"full_name": t.repo}, ref="main", sha=t.base))
+            self.assertEqual(t.checkout(status, pull), path)
+            for obj, key, value in [(execution, "actively_bound", False),
+                                    (execution["external_binding"], "present", True),
+                                    (lease, "status", "active-binding-drift"),
+                                    (run, "envelope_sha256", "0" * 64),
+                                    (pull["head"], "ref", "other"),
+                                    (pull["base"], "sha", t.head), (pull, "draft", True)]:
+                with patch.dict(obj, {key: value}), self.assertRaises(ValueError):
+                    t.checkout(status, pull)
+
+    def test_mutable_profile_cannot_issue_or_verify_review(self):
+        release = Path("/nix/store/example-grabowski-operator")
+        with patch.object(Path, "resolve", return_value=release), \
+                patch("moneypenny.review.sys") as system:
+            system.flags.isolated = 1
+            system.executable = "/nix/var/nix/profiles/grabowski-operator/bin/python3"
+            with self.assertRaises(ValueError):
+                _require_operator_release()
+            system.executable = str(release / "bin/python3")
+            _require_operator_release()
+            system.flags.isolated = 0
+            with self.assertRaises(ValueError):
+                _require_operator_release()
+
+    def test_no_retry_under_uncertainty(self):
+        calls = []
+
+        def lost(**request):
+            calls.append(request["decision_review_binding"])
+            raise TimeoutError
+
+        result = _submit(lost, [], Path.cwd(), self.binding)
+        self.assertEqual(result["action"], "reconcile")
+        self.assertEqual(calls, [{**self.binding, "first_attempt_only": True}])
+        self.assertNotIn("first_attempt_only", self.binding)
+        for reply in [None, {}, {"unit": "unknown"}, {"unit": "grabowski-job-123456789abc"}]:
+            self.assertEqual(_submit(lambda **kw: reply, [], ".", self.binding)["action"], "reconcile")
+
+    def test_subscription_and_picker(self):
+        price = dict(cost_mode="subscription_included", marginal_cost_usd=0, automatic_overage=False,
+                     credits_allowed=False, payg_fallback_allowed=False)
+        pool = dict(status="available", active_sessions=0, max_concurrency=1)
+        route = dict(route="review", harness="claude", review_only=True, enabled=True,
+                     permission_mode="plan", quota_pools=["claude-pro"],
+                     review_capabilities=["independent-review"], runtime_admission={"status": "available"})
+        picker = dict(status="observed", aliases={"opus": "opus-7-0"}, models={"opus-7-0": ["high"]},
+                      account_binding_sha256="c" * 64, qualification_required=[])
+        catalog = dict(validation={"valid": True}, state_status="current", catalog_fresh=True,
+                       state_available=True, automatic_execution_authorized=True,
+                       quota_pools={"claude-pro": price}, quota_pool_runtime={"claude-pro": pool},
+                       review_model_inventory={"claude": picker},
+                       models=[dict(id="opus-7.0", provider_family="anthropic", routes=[route])])
+        self.assertEqual(_reviewer(catalog, "openai", None)[1], "opus-7-0")
+        for obj, key, value in [(pool, "active_sessions", 1), (price, "credits_allowed", True),
+                                (pool, "status", "unknown"), (route, "review_only", False),
+                                (price, "payg_fallback_allowed", True), (catalog, "catalog_fresh", False)]:
+            with patch.dict(obj, {key: value}), self.assertRaises(ValueError):
+                _reviewer(catalog, "openai", None)
+        with self.assertRaises(ValueError):
+            _reviewer(catalog, "anthropic", None)
+        route["runtime_admission"]["status"] = "degraded"
+        picker["qualification_required"] = ["opus-7-0"]
+        pool["status"] = "unknown"
+        with self.assertRaises(ValueError):
+            _reviewer(catalog, "openai", None)
+        self.assertEqual(_reviewer(catalog, "openai", "opus")[0], "review")
+
+    @unittest.skipUnless(origin, "installed operator integration")
+    def test_concurrent_processes_restart_and_lost_response(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "jobs").mkdir(mode=0o700)
+            with concurrent.futures.ProcessPoolExecutor(2) as workers:
+                futures = [workers.submit(allocate, root, dict(self.binding, slot=slot))
+                           for slot in ("claude", "codex")]
+                results = [f.result()["action"] for f in futures]
+            self.assertCountEqual(results, ["observe", "reconcile"])
+            self.assertEqual(allocate(root, self.binding)["action"], "reconcile")
+            other = dict(self.binding, head_sha="3" * 40)
+            self.assertEqual(allocate(root, other, True)["error"], "TimeoutError")
+            self.assertEqual(allocate(root, other)["error"], "ValueError")
+            # Deliberate follow-ups remain a separate native operation.
+            now = time.time_ns()
+            scope = {"decision_bound_review": other, "started_at_unix_ns": now}
+            origin._allocate_decision_review_order(scope, now // 10**9,
+                order_root=root / "order", jobs_root=root / "jobs", first_review_only=False)
