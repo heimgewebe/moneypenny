@@ -116,7 +116,16 @@ def _workspace(revision):
         ["/run/current-system/sw/bin/gh", "api", "--hostname", "github.com",
          f"repos/{revision.repo}/pulls/{revision.pr}"],
         check=True, timeout=20, capture_output=True).stdout)
-    return revision.checkout(grabowski_bureau_pickup_status(revision.run), pull)
+    status = grabowski_bureau_pickup_status(revision.run)
+    path = revision.checkout(status, pull)
+    run = status["coordination"]["run"]
+    branch = subprocess.run(["/run/current-system/sw/bin/git", "-C", str(path),
+                             "branch", "--show-current"], check=True, timeout=10,
+                            capture_output=True, text=True).stdout.strip()
+    if branch != run["workspace_branch"]:
+        raise ValueError("local branch changed")
+    lease = status["coordination"]["lease"]["binding"]
+    return path, lease["lease_snapshots"]
 
 
 def first_review(revision: Revision, *, author: str, qualify=None):
@@ -126,8 +135,9 @@ def first_review(revision: Revision, *, author: str, qualify=None):
     from grabowski_coding_agent_router_cli import claude_account_binding
     from grabowski_decision_reviews import REVIEW_ROLE_LAUNCHER_PREFIX, resolve_registration_binding
     from grabowski_operator_core import grabowski_job_start
+    from grabowski_decision_reviews import review_role_provenance
 
-    path = _workspace(revision)
+    path, generation = _workspace(revision)
     head, fingerprint, dirty = current_binding(path, revision.base)
     if dirty or head != revision.head:
         raise ValueError("review requires a clean exact checkout")
@@ -145,8 +155,11 @@ def first_review(revision: Revision, *, author: str, qualify=None):
         "repo": revision.repo, "pr": revision.pr, "head_sha": head,
         "base_sha": revision.base, "slot": "claude",
     }, cwd=path)
+    provenance = review_role_provenance(argv, binding, cwd=path)
+    if not provenance or provenance["review_route"]["route_id"] != route:
+        raise ValueError("selected reviewer differs from native role")
     if (claude_review_cost_defect(command, str(path)) or claude_account_binding() != account
-            or _workspace(revision) != path):
+            or _workspace(revision) != (path, generation)):
         raise ValueError("account, cost or assignment changed")
     result = _submit(grabowski_job_start, argv, path, binding)
     return {**result, "binding": binding, "route": route, "run": revision.run}
