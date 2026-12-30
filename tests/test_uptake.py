@@ -91,7 +91,7 @@ class TestUptake(unittest.TestCase):
     @patch.object(u.Revision, "checkout", return_value="verified")
     def test_handoff_rechecks_freshness_and_owner(self, checkout, clock):
         s = status()
-        s["coordination"]["lease"]["binding"]["lease_snapshots"][0]["expires_at_unix"] = 131
+        s["coordination"]["lease"]["binding"]["lease_snapshots"][0]["expires_at_unix"] = 251
         revision = work.select([pr], branch, head, base)
         guarded = u._delegated(work, revision, branch, work.generation(s))
         self.assertEqual(vars(guarded), vars(revision))

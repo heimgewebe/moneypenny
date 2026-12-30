@@ -225,6 +225,63 @@ class ReviewTest(unittest.TestCase):
                 self.assertEqual(result["action"], "reconcile")
                 self.assertEqual(result["unit"], "u")
 
+    def test_definite_pre_registration_failure_releases_only_own_pool(self):
+        resources = Mock()
+        lease = [{"resource_key": "service:coding-agent-pool:pool"}]
+        resources.acquire_resources.return_value = dict(leases=lease, expires_at_unix=time.time() + 1400)
+        start = Mock(return_value={"dispatch_outcome": "not_started", "unit": None})
+        with patch.dict("sys.modules", grabowski_resources=resources, grabowski_operator_core=Mock()), \
+                patch("moneypenny.review._require_operator_release"):
+            result = _reserved_review(("pool",), "run", Mock(),
+                                      lambda: _submit(start, [], ".", self.binding), wait=True)
+        self.assertEqual(result["action"], "reconcile")
+        owner, keys = resources.acquire_resources.call_args.args
+        resources.release_resources.assert_called_once_with(owner, keys, expected_leases=lease)
+        start.assert_called_once()
+
+    def test_registration_child_rechecks_assignment(self):
+        import io
+        import json
+        import sys
+        from moneypenny.review import _bounded_start
+
+        # Execute the actual child program with a controlled operator.
+        pickup, core = Mock(), Mock()
+        lease = dict(status="active-bound", binding=dict(
+            lease_snapshots=[{"generation": 1}], owner_id="bureau-run:run", min_expires_at_unix=251))
+        status = dict(coordination=dict(status="coordinated", blocking=False, lease=lease,
+                                        run=dict(run_id="run", state="assigned")),
+                      execution_binding=dict(actively_bound=True, external_binding=dict(present=False)))
+        pickup.grabowski_bureau_pickup_status.return_value = status
+        core.grabowski_job_start.return_value = dict(dispatch_outcome="started", unit="job")
+        with patch("moneypenny.review.subprocess.run", side_effect=TimeoutError) as proc:
+            with self.assertRaises(TimeoutError):
+                _bounded_start(_assignment=("run", [{"generation": 1}], 150))
+        code = proc.call_args.args[0][-1]
+        release = Path(sys.executable).parent.parent
+
+        def invoke():
+            output = io.StringIO()
+            with patch.dict(sys.modules, grabowski_bureau_pickup=pickup, grabowski_operator_core=core), \
+                    patch("sys.stdin", io.StringIO(proc.call_args.kwargs["input"])), \
+                    patch("sys.stdout", output), patch("time.time", return_value=100), \
+                    patch("pathlib.Path.resolve", return_value=release), \
+                    patch("sys.executable", str(release / "bin/python3")):
+                try:
+                    exec(code, {})
+                except SystemExit as exc:
+                    self.assertEqual(exc.code, 0)
+            return json.loads(output.getvalue())["dispatch_outcome"]
+
+        for obj, change in [(lease["binding"], dict(min_expires_at_unix=250)),
+                            (lease["binding"], dict(lease_snapshots=[{"generation": 2}])),
+                            (status["execution_binding"], dict(actively_bound=False))]:
+            with patch.dict(obj, change):
+                self.assertEqual(invoke(), "not_started")
+        core.grabowski_job_start.assert_not_called()
+        self.assertEqual(invoke(), "started")
+        core.grabowski_job_start.assert_called_once_with()
+
     def test_registration_timeout_never_retries(self):
         from moneypenny.review import _bounded_start
         with patch("moneypenny.review.subprocess.run", side_effect=TimeoutError) as call:

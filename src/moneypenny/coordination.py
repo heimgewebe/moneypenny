@@ -191,14 +191,21 @@ def _plan(revision, path, validate):
 
 
 def _review_state(scan):
-    if (scan["status"] == "not_applicable" and not scan["errors"]
-            and scan["attempt_count"] == 0 and not scan["attempts"]
+    if (not isinstance(scan, dict) or type(scan.get("errors")) is not list
+            or type(scan.get("attempts")) is not list
+            or type(scan.get("attempt_count")) is not int
+            or scan["attempt_count"] != len(scan["attempts"])
+            or not all(isinstance(item, dict) for item in scan["attempts"])):
+        return "reconcile"
+    if (scan.get("status") == "not_applicable" and not scan["errors"]
+            and scan["attempt_count"] == 0
+            and type(scan.get("skipped_prelaunch_stub_count")) is int
             and scan["skipped_prelaunch_stub_count"] == 0):
         return "new"
     for item in scan["attempts"]:
         if item.get("classification") == "material_reject":
             return "rework"
-    if (scan["status"] == "settled" and not scan["errors"] and scan["attempt_count"] == 1
+    if (scan.get("status") == "settled" and not scan["errors"] and scan["attempt_count"] == 1
             and len(scan["attempts"]) == 1):
         item = scan["attempts"][0]
         if (item.get("classification") == "pass" and item.get("verdict") == "PASS_THIS_REVISION"
@@ -268,5 +275,7 @@ def coordinate(revision: Revision):
                 scan = observe(revision, patch)
     validate()
     state = _review_state(scan)
+    attempts = scan.get("attempts") if isinstance(scan, dict) else None
     return dict(result, action="reconcile" if state == "new" else state,
-                units=[x["unit"] for x in scan["attempts"] if x.get("unit")])
+                units=[x["unit"] for x in attempts if isinstance(x, dict) and x.get("unit")]
+                if isinstance(attempts, list) else [])

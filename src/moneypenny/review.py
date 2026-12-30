@@ -174,16 +174,34 @@ _GRACE_SECONDS = 90
 def _bounded_start(**request):
     # Bound registration even if the native per-revision lock stalls. The
     # operator still owns the durable unit, its timeout and any late receipt.
-    code = """import json, sys
+    code = """import json, sys, time
 from pathlib import Path
 from grabowski_operator_core import grabowski_job_start
 request = json.load(sys.stdin)
 release = Path('/nix/var/nix/profiles/grabowski-operator').resolve(strict=True)
 if Path(sys.executable) != release / 'bin/python3':
     raise ValueError('operator changed')
+assignment = request.pop("_assignment")
+if assignment is not None:
+    from grabowski_bureau_pickup import grabowski_bureau_pickup_status
+    run, generation, margin = assignment
+    status = grabowski_bureau_pickup_status(run)
+    coord = status["coordination"]
+    lease = coord["lease"]
+    if (coord["status"] != "coordinated" or coord["blocking"] is not False
+            or coord["run"]["run_id"] != run or coord["run"]["state"] != "assigned"
+            or status["execution_binding"]["actively_bound"] is not True
+            or status["execution_binding"]["external_binding"]["present"] is not False
+            or lease["status"] != "active-bound" or not generation
+            or lease["binding"]["lease_snapshots"] != generation
+            or lease["binding"]["owner_id"] != "bureau-run:" + run
+            or lease["binding"]["min_expires_at_unix"] <= time.time() + margin):
+        print(json.dumps({"dispatch_outcome": "not_started", "unit": None}))
+        sys.exit(0)
 job = grabowski_job_start(**request)
 print(json.dumps({key: job.get(key) for key in ('dispatch_outcome', 'unit')}))
 """
+    request.setdefault("_assignment", None)
     reply = subprocess.run([sys.executable, "-I", "-B", "-c", code], check=True,
                            timeout=_START_SECONDS, input=json.dumps(request),
                            text=True, capture_output=True)
@@ -222,6 +240,9 @@ def _reserved_review(pools, run, preflight, submit, *, wait):
             print("review reservation release failed:", error, file=sys.stderr)
         raise
     result = submit()
+    if result["action"] == "not_started":
+        error = release()
+        return dict(result, action="reconcile", release_error=error)
     if result["action"] != "observe":
         return result
     remaining = expiry - time.time() - 15
@@ -275,6 +296,8 @@ def _submit(start, argv, path, binding):
     try:
         job = start(argv=argv, cwd=str(path), runtime_seconds=_JOB_SECONDS,
                     decision_review_binding={**binding, "first_attempt_only": True})
+        if job.get("dispatch_outcome") == "not_started" and job.get("unit") is None:
+            return {"action": "not_started"}
         unit = job["unit"]
         if (job.get("dispatch_outcome") == "started" and isinstance(unit, str)
                 and re.fullmatch(r"grabowski-job-[0-9a-f]{12}", unit)):
@@ -375,8 +398,11 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
         if current_binding(path, revision.base) != (head, fingerprint, False):
             raise ValueError("review source changed during admission")
 
+    def register(**request):
+        return _bounded_start(_assignment=(revision.run, generation, _START_SECONDS + 30), **request)
+
     result = _reserved_review(pools, revision.run, preflight,
-                              lambda: _submit(_bounded_start, argv, path, binding), wait=wait)
+                              lambda: _submit(register, argv, path, binding), wait=wait)
     return {**result, "binding": binding, "route": route, "run": revision.run}
 
 

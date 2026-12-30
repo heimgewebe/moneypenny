@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlencode
 
 from .coordination import coordinate
-from .review import Revision, _require_operator_release
+from .review import Revision, _START_SECONDS, _require_operator_release
 
 
 _REPO = "heimgewebe/moneypenny"
@@ -62,7 +62,7 @@ class OpenAIWork:
                 or not all(type(row.get(k)) is int for k in
                            ("acquired_at_unix", "updated_at_unix", "expires_at_unix"))
                 or not 0 < row["acquired_at_unix"] <= row["updated_at_unix"]
-                <= time.time() < row["expires_at_unix"] - 30):
+                <= time.time() < row["expires_at_unix"] - _START_SECONDS - 30):
             raise ValueError("incomplete or expired lease generation")
         return [row.copy()]
 

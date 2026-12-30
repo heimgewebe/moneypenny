@@ -187,6 +187,15 @@ class Coordination(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "since wake"):
                 review._bound_workspace(target(), (Path.cwd(), ["original"], 2))
 
+    def test_missing_ledger_is_not_a_clean_slate(self):
+        for key in fresh():
+            state = fresh()
+            del state[key]
+            self.assertEqual(c._review_state(state), "reconcile")
+        for key in ("errors", "attempts", "attempt_count", "skipped_prelaunch_stub_count"):
+            for value in (None, False, "", 0.0):
+                self.assertEqual(c._review_state(dict(fresh(), **{key: value})), "reconcile")
+
     def test_ambiguous_prior_review_never_starts_another(self):
         for state in (dict(fresh(), errors=["missing"]), dict(fresh(), skipped_prelaunch_stub_count=1),
                       dict(fresh(), status="blocked"), dict(settled(), attempt_count=2)):
