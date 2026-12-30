@@ -166,6 +166,7 @@ def _plan(revision, path, validate):
         paths = [p.decode("ascii") for p in paths]
         if "src/moneypenny/review.py" not in paths:
             paths.append("src/moneypenny/review.py")
+        validate()
         try:
             # Only the included ChatGPT CLI. There is no metered API budget.
             native.grabowski_agent_competition_start(
