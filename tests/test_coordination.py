@@ -100,6 +100,16 @@ class Coordination(unittest.TestCase):
             plan.assert_called_once()
             native.grabowski_agent_competition_start.assert_called_once()
 
+    def test_malformed_existing_plan_never_resubmitted(self):
+        native = Mock()
+        native._competition_id.return_value = "same-plan"
+        native.grabowski_agent_competition_status.return_value = dict(
+            manifest_present=True, candidate_ready=True, candidate={"patch_available": True})
+        with patch.dict(sys.modules, grabowski_agent_competition=native):
+            result = c._plan(target(), Path.cwd(), Mock())
+        self.assertEqual(result["action"], "reconcile")
+        native.grabowski_agent_competition_start.assert_not_called()
+
     def test_unsupported_and_deleted_files_need_operator_scope(self):
         native = Mock()
         native._competition_dir.return_value.lstat.side_effect = FileNotFoundError
@@ -136,6 +146,11 @@ class Coordination(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.coordinate(r)
             self.assertEqual(review.call_count, 1)
+            ws.side_effect = None
+            scan.side_effect = [fresh(), fresh(), fresh(), fresh(), fresh(), settled()]
+            review.side_effect = c.ReviewUnavailable("capacity")
+            self.assertEqual(c.coordinate(r)["action"], "WAIT")
+            self.assertEqual(c.coordinate(r)["action"], "operator_acceptance_required")
             changed = (workspace[0], ["replacement"], 2)
             for scans, reads in [([fresh(), fresh()], [workspace, workspace, changed]),
                                  ([settled()], [workspace, changed])]:
@@ -143,7 +158,7 @@ class Coordination(unittest.TestCase):
                 ws.side_effect = reads
                 with self.assertRaises(ValueError):
                     c.coordinate(r)
-            self.assertEqual(review.call_count, 1)
+            self.assertEqual(review.call_count, 3)
 
     def test_concurrent_review_precedes_every_planner_outcome(self):
         r = target()

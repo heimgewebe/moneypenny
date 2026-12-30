@@ -297,10 +297,20 @@ class Tests(unittest.TestCase):
         self.assertIs(b.begin_invocation(grant, planning_id(a.snapshot)).state, InvocationState.NEW)
         m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
         r = Coordinator(a, "dot", budget=b, model=m, advisory_only=False).handle(self.event)
-        self.assertEqual(r.decision.action, Action.WAIT)
-        self.assertEqual(m.calls, 0)
+        self.assertEqual(r.decision.action, Action.RECONCILE)
+        self.assertIsNone(a.active)
+        successor = Coordinator(a, "penny", budget=b, model=m, advisory_only=False)
+        self.assertEqual(successor.handle(self.event).decision.action, Action.RECONCILE)
+        self.assertIsNone(a.active)
+        self.assertEqual((m.calls, b.reserved, b.settlements), (0, 1, []))
         self.assertNotIn("apply", a.calls)
-        self.assertIsNotNone(a.active)
+        b.settle(grant, outcome=Outcome.CONFIRMED, result=ModelResult(
+            Decision(Action.DISPATCH, "eligible", "agent-a"), "receipt", 10,
+            grant.reservation_id, grant.planning_id, grant.account_binding, grant.model))
+        self.assertIs(successor.handle(self.event).receipt.outcome, Outcome.CONFIRMED)
+        successor.handle(self.event)
+        self.assertEqual((m.calls, b.reserved, a.calls.count("apply")), (0, 1, 1))
+        self.assertIsNone(a.active)
 
     def test_settled_model_result_is_recovered_without_second_call(self):
         a, b = Authority(ready()), Budget()

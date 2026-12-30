@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 
-from .review import Revision, _free, _require_operator_release, _workspace, first_review, observe
+from .review import ReviewUnavailable, Revision, _free, _require_operator_release, _workspace, first_review, observe
 
 
 def _identity(revision):
@@ -183,7 +183,10 @@ def _plan(revision, path, validate):
             return {"action": "reconcile", "planner": identifier}
         if (status["candidate_ready"] or status["task"]["state"] not in ("queued", "running", "launching", "starting")
                 or time.monotonic() >= deadline):
-            return _decision(status, revision, path, identifier)
+            try:
+                return _decision(status, revision, path, identifier)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return {"action": "reconcile", "planner": identifier, "reason": "invalid planner receipt"}
         time.sleep(8)
 
 
@@ -251,11 +254,18 @@ def coordinate(revision: Revision):
             validate()
             if plan["action"] != "REVIEW":
                 return dict(result, action=plan["action"])
-            dispatch = first_review(revision, author="openai", wait=True,
-                                    expected_workspace=(path, generation, size),
-                                    expected_diff=fingerprint)
-            result["dispatch"] = dispatch["action"]
-            scan = observe(revision, patch)
+            try:
+                dispatch = first_review(revision, author="openai", wait=True,
+                                        expected_workspace=(path, generation, size),
+                                        expected_diff=fingerprint)
+            except ReviewUnavailable as exc:
+                validate()
+                scan = observe(revision, patch)
+                if _review_state(scan) == "new":
+                    return dict(result, action="WAIT", reason=str(exc))
+            else:
+                result["dispatch"] = dispatch["action"]
+                scan = observe(revision, patch)
     validate()
     state = _review_state(scan)
     return dict(result, action="reconcile" if state == "new" else state,

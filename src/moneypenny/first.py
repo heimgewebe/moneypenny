@@ -54,7 +54,7 @@ def _local(execution):
     args = execution.get("argv")
     seconds = execution.get("runtime_seconds")
     return (execution.get("mode") == SYSTEM and execution.get("policy") == "autonomous"
-            and execution.get("preferred_host", "heim-pc") == "heim-pc"
+            and execution.get("preferred_host") == "heim-pc"
             and execution.get("resume_policy") == "never"
             and type(seconds) is int and 1 <= seconds <= 3000
             and isinstance(args, list) and bool(args)

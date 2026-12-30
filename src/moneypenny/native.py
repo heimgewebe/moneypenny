@@ -123,7 +123,7 @@ class Native:
             raise ValueError("repository pickup requires an isolated workspace")
         if not keys or any(k.startswith("bureau:") for k in keys):
             raise ValueError("unsupported resource scope")
-        self.adapter = self.adapter_module.GrabowskiTaskAdapter(source_root=self.source)
+        self.adapter = self.adapter_module.GrabowskiTaskAdapter(source_root=Path(self.tasks.__file__).resolve().parent)
         if self.adapter.tasks is not self.tasks:
             raise ValueError("executor import drift")
         return task.sha256, keys, sorted(set(task.capabilities) | {"grabowski"}), workspace
@@ -178,6 +178,8 @@ class Native:
             raise ValueError("checkout no longer matches the original workspace intent")
 
     def ready(self, run, handoff):
+        # Bureau has materialized the worktree and bound handoff.cwd by now.
+        # Never skip the live cwd check at the point of delivery.
         self.preflight(handoff, False)
         status = self.p.grabowski_bureau_pickup_status(run["run_id"])
         if status["execution_binding"]["actively_bound"] is not True:
@@ -214,3 +216,10 @@ def cycle(*approved):
         task, revision, digest, attempt = approved
         grant = LocalApproval(task, int(revision), digest, int(attempt))
     return first(Native(), grant)
+
+
+if __name__ == "__main__":
+    # Public diagnostic entry point. Never interpret CLI input as approval.
+    if len(sys.argv) != 1:
+        raise SystemExit("usage: python -m moneypenny.native")
+    print(json.dumps(cycle()), flush=True)

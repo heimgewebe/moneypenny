@@ -168,6 +168,49 @@ class FirstPickup(TestCase):
         self.assertEqual(native.survey(), dict(action="WAIT", ready=5, supported=1,
                          invalid=4, reason="operator approval required"))
 
+    def test_explicit_host_required(self):
+        del self.cfg["preferred_host"]
+        self.assertEqual(first(self.n, approval)["action"], "WAIT")
+        self.n.pickup.assert_not_called()
+
+    def test_native_bound_worktree_preflight(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        try:
+            import grabowski_tasks
+            import grabowski_bureau_pickup
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("grabowski_tasks", "grabowski_bureau_pickup"):
+                raise
+            self.skipTest("installed Grabowski operator required")
+
+        native = Native.__new__(Native)
+        native.tasks = grabowski_tasks
+        native.p = grabowski_bureau_pickup
+        with tempfile.TemporaryDirectory() as root:
+            repo = Path(root).resolve() / "repo"
+            tree = repo.parent / "tree"
+
+            def git(*args):
+                subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=True)
+
+            repo.mkdir()
+            git("init", "-q")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-qm", "base")
+            cfg = dict(argv=[sys.executable, "-I", "-B", "--version"], runtime_seconds=180)
+            native.preflight(cfg, True)
+            git("worktree", "add", "--detach", str(tree), "HEAD")
+            handoff = dict(cfg, cwd=str(tree))
+            native.preflight(handoff, False)
+            with self.assertRaises(ValueError):
+                native.preflight(cfg, False)
+            git("worktree", "remove", str(tree))
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                native.preflight(handoff, False)
+
     def test_short_lease(self):
         native = Native.__new__(Native)
         native.p = Mock()

@@ -100,6 +100,10 @@ def _reviewer(catalog, author, qualification):
 _PROVIDERS = {"claude": "anthropic", "codex": "openai"}
 
 
+class ReviewUnavailable(ValueError):
+    """No eligible independent subscription slot before submission."""
+
+
 def _automatic(catalog, plan, author, resolve, selected=None):
     """Only fall through before submission. Never infer launch rights from a ranking."""
     if not (author in ("anthropic", "openai", "xai") and catalog["validation"]["valid"] is True
@@ -133,7 +137,7 @@ def _automatic(catalog, plan, author, resolve, selected=None):
                        ("harness", "model", "effort", "quota_pools", "argv_prefix"))):
             raise ValueError("review contract changed")
         return item["route"], contract["argv_prefix"], tuple(pools)
-    raise ValueError("no independent subscription capacity")
+    raise ReviewUnavailable("no independent subscription capacity")
 
 
 def _free(catalog, key, *, review_harness=None):

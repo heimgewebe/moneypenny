@@ -27,6 +27,34 @@ def status():
 
 
 class TestUptake(unittest.TestCase):
+    def test_history_boundary_and_dirty_checkout(self):
+        def fake_git(argv, **kwargs):
+            args = argv[4:]
+            cmd = args[0]
+            if cmd == "symbolic-ref":
+                value = "refs/heads/" + branch
+            elif cmd == "status":
+                value = dirty
+            elif cmd == "rev-parse":
+                value = str(length) if args[1] == "HEAD" else "0" if args[1].startswith("refs/") else args[1]
+            elif cmd == "show":
+                value = str(int(args[-1]) - 1) if args[-2] == "--format=%P" else "openai"
+            else:
+                self.fail(args)
+            return type("Response", (), {"stdout": value})()
+
+        with patch.object(u, "_require_operator_release"), patch.object(u, "_status", return_value=status()), \
+                patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kw: path), \
+                patch.object(u.subprocess, "run", side_effect=fake_git), patch.object(u, "_api") as api:
+            dirty = ""
+            length = 32
+            self.assertEqual(u._local(work, branch), ("32", "0"))
+            length = 33
+            self.assertIn("32 commits", u.uptake(work)["reason"])
+            dirty = " M file"
+            self.assertEqual(u.uptake(work)["action"], "reconcile")
+            api.assert_not_called()
+
     def test_identity(self):
         for key, value in (("run_id", "other"), ("attempt", 2), ("worker_id", "other"),
                            ("task_id", "other"), ("envelope_sha256", "d" * 64),

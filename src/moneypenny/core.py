@@ -481,8 +481,14 @@ class Coordinator:
                     settled = False
                 if settled is not True:
                     return Result(Decision(Action.WAIT, "budget settlement uncertain"))
+            elif invocation.state is InvocationState.UNCERTAIN and invocation.result is None:
+                # The durable budget intent still excludes another call. This
+                # wake made no invocation. Release only its own task fence so
+                # a later wake can observe settlement of the original grant.
+                retain_fence = False
+                return Result(Decision(Action.RECONCILE, "prior model invocation requires recovery"))
             else:
-                return Result(Decision(Action.WAIT, "prior model invocation requires recovery"))
+                return Result(Decision(Action.WAIT, "invalid model invocation state"))
             retain_fence = False
             decision = model_result.decision
             if not isinstance(decision, Decision) or not allowed(current, decision):

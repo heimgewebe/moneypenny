@@ -93,6 +93,10 @@ def _status(run):
     return grabowski_bureau_pickup_status(run)
 
 
+class _LocalHold(ValueError):
+    """The checkout is changing or its delegation is not established."""
+
+
 def _local(work, branch):
     path = Path.home() / "repos/.bureau-worktrees" / work.run
     if path.resolve(strict=True) != path:
@@ -105,6 +109,8 @@ def _local(work, branch):
 
     if git("symbolic-ref", "HEAD") != "refs/heads/" + branch:
         raise ValueError("branch drift")
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        raise _LocalHold("checkout has local changes")
     head = git("rev-parse", "HEAD")
     base = git("rev-parse", "refs/remotes/origin/main")
     if git("rev-parse", head + "^{tree}") == git("rev-parse", base + "^{tree}"):
@@ -119,12 +125,14 @@ def _local(work, branch):
         if len(parents) == 2 and parents[1] == base:
             if git("rev-parse", current + "^{tree}") == git("rev-parse", base + "^{tree}"):
                 return head, base
-            return None
+            raise _LocalHold("merge contains undelegated changes")
         if (len(parents) != 1 or git("show", "-s",
                 "--format=%(trailers:key=Penny-Author,valueonly)", current) != "openai"):
-            return None
+            raise _LocalHold("commit outside delegation")
         current = parents[0]
-    return None
+    if current == base:
+        return head, base
+    raise _LocalHold("delegation history exceeds 32 commits")
 
 
 def _delegated(work, revision, branch, generation):
@@ -149,7 +157,10 @@ def uptake(work: OpenAIWork):
     if branch is None:
         return {"action": "WAIT", "reason": "no active assignment"}
     generation = work.generation(before)
-    local = _local(work, branch)
+    try:
+        local = _local(work, branch)
+    except _LocalHold as exc:
+        return {"action": "reconcile", "reason": str(exc)}
     if not local:
         return {"action": "WAIT", "reason": "no delegated change"}
     if _api("user")["id"] != work.account:
