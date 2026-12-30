@@ -206,7 +206,7 @@ if assignment is not None:
         print(json.dumps({"dispatch_outcome": "not_started", "unit": None}))
         sys.exit(0)
 job = grabowski_job_start(**request)
-print(json.dumps({key: job.get(key) for key in ('dispatch_outcome', 'unit')}))
+print(json.dumps({key: job[key] for key in ('dispatch_outcome', 'unit') if key in job}))
 """
     request.setdefault("_assignment", None)
     reply = subprocess.run([sys.executable, "-I", "-B", "-c", code], check=True,
@@ -303,7 +303,7 @@ def _submit(start, argv, path, binding):
     try:
         job = start(argv=argv, cwd=str(path), runtime_seconds=_JOB_SECONDS,
                     decision_review_binding={**binding, "first_attempt_only": True})
-        if job.get("dispatch_outcome") == "not_started" and job.get("unit") is None:
+        if type(job) is dict and job == {"dispatch_outcome": "not_started", "unit": None}:
             return {"action": "not_started"}
         unit = job["unit"]
         if (job.get("dispatch_outcome") == "started" and isinstance(unit, str)

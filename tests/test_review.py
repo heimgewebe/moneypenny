@@ -245,6 +245,18 @@ class ReviewTest(unittest.TestCase):
         resources.release_resources.assert_called_once_with(owner, keys, expected_leases=lease)
         start.assert_called_once()
 
+    def test_missing_unit_does_not_release_pool(self):
+        resources = Mock()
+        resources.acquire_resources.return_value = dict(leases=[{}], expires_at_unix=time.time() + 1400)
+        start = Mock(return_value={"dispatch_outcome": "not_started"})
+        with patch.dict("sys.modules", grabowski_resources=resources, grabowski_operator_core=Mock()), \
+                patch("moneypenny.review._require_operator_release"):
+            result = _reserved_review(("pool",), "run", Mock(),
+                                      lambda: _submit(start, [], ".", self.binding), wait=True)
+        self.assertEqual(result["action"], "reconcile")
+        resources.release_resources.assert_not_called()
+        start.assert_called_once()
+
     def test_registration_child_rechecks_assignment(self):
         import io
         import json
@@ -283,16 +295,18 @@ class ReviewTest(unittest.TestCase):
                     exec(code, {})
                 except SystemExit as exc:
                     self.assertEqual(exc.code, 0)
-            return json.loads(output.getvalue())["dispatch_outcome"]
+            return json.loads(output.getvalue())
 
         for obj, change in [(lease["binding"], dict(min_expires_at_unix=1210)),
                             (lease["binding"], dict(lease_snapshots=[{"generation": 2}])),
                             (status["execution_binding"], dict(actively_bound=False))]:
             with patch.dict(obj, change):
-                self.assertEqual(invoke(), "not_started")
+                self.assertEqual(invoke(), {"dispatch_outcome": "not_started", "unit": None})
         core.grabowski_job_start.assert_not_called()
-        self.assertEqual(invoke(), "started")
+        self.assertEqual(invoke(), {"dispatch_outcome": "started", "unit": "job"})
         core.grabowski_job_start.assert_called_once_with()
+        core.grabowski_job_start.return_value = {"dispatch_outcome": "not_started"}
+        self.assertEqual(invoke(), {"dispatch_outcome": "not_started"})
 
     def test_registration_timeout_never_retries(self):
         from moneypenny.review import _bounded_start
