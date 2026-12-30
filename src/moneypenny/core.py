@@ -327,7 +327,9 @@ def classify(snapshot: Snapshot) -> Decision | None:
         return Decision(Action.RECONCILE, "review already active")
     if snapshot.state != "ready":
         return Decision(Action.WAIT, "task not ready")
-    if len(set(r.route_id for r in snapshot.routes)) != len(snapshot.routes):
+    if any(not isinstance(r, Route) or not _route_id(r.route_id) for r in snapshot.routes):
+        return Decision(Action.WAIT, "invalid execution route")
+    if len({r.route_id for r in snapshot.routes}) != len(snapshot.routes):
         return Decision(Action.WAIT, "ambiguous execution route")
     if (not isinstance(snapshot.planner_account, str) or not snapshot.planner_account
             or snapshot.planner_account != snapshot.planner_account.strip()):

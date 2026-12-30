@@ -67,13 +67,16 @@ class OpenAIWork:
             raise ValueError("incomplete or expired lease generation")
         return [row.copy()]
 
+    def owns(self, account):
+        return type(account) is int and account == self.account
+
     def select(self, rows, branch, head, base):
         if not isinstance(rows, list) or len(rows) > 1:
             raise ValueError("ambiguous PR selection")
         if not rows:
             return None
         row = rows[0]
-        if (row["user"]["id"] != self.account or row["state"] != "open"
+        if (not self.owns(row["user"]["id"]) or row["state"] != "open"
                 or row["base"]["repo"]["full_name"] != _REPO
                 or row["head"]["repo"]["full_name"] != _REPO
                 or row["base"]["ref"] != "main" or row["head"]["ref"] != branch):
@@ -143,7 +146,7 @@ def _delegated(work, revision, branch, generation):
     class DelegatedRevision(Revision):
         def checkout(self, status, pull):
             if (work.assignment(status) != branch or work.generation(status) != generation
-                    or pull["user"]["id"] != work.account):
+                    or not work.owns(pull["user"]["id"])):
                 raise ValueError("delegation changed during coordination")
             return super().checkout(status, pull)
 
@@ -164,7 +167,7 @@ def uptake(work: OpenAIWork):
         return {"action": "reconcile", "reason": str(exc)}
     if not local:
         return {"action": "WAIT", "reason": "no delegated change"}
-    if _api("user")["id"] != work.account:
+    if not work.owns(_api("user")["id"]):
         raise ValueError("GitHub account changed")
     query = urlencode(dict(state="open", base="main", head="heimgewebe:" + branch, per_page=2))
     rows = _api("repos/" + _REPO + "/pulls?" + query)

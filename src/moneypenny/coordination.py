@@ -36,8 +36,10 @@ def _choices(catalog):
     if not (catalog["validation"]["valid"] is True and catalog["state_status"] == "current"
             and catalog["catalog_fresh"] is True and catalog["automatic_execution_authorized"] is True
             and inventory["status"] == "observed" and inventory["remote_usage_authenticated"] is True
-            and inventory["account_binding_sha256"] and _free(catalog, pool)
+            and isinstance(inventory.get("account_binding_sha256"), str)
+            and re.fullmatch("[0-9a-f]{64}", inventory["account_binding_sha256"]) and _free(catalog, pool)
             and usage["quota_status"] == "measured" and type(left) in (float, int)
+            and type(usage.get("reserve_floor")) in (int, float)
             and 0 <= usage["reserve_floor"] < left <= 1):
         return []
     choices = []
@@ -258,7 +260,7 @@ def coordinate(revision: Revision):
         raise ValueError("unsupported repository")
     path, generation, size = _workspace(revision)
     head, fingerprint, dirty = current_binding(path, revision.base)
-    if dirty or head != revision.head:
+    if dirty is not False or head != revision.head:
         raise ValueError("unbound source")
 
     def validate():

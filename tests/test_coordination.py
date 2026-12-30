@@ -53,7 +53,12 @@ class Coordination(unittest.TestCase):
                        quota_pool_runtime={pool: usage}, quota_pools={pool: price},
                        models=[dict(id=m, provider_family="openai", routes=[dict(route, route=m)]) for m in models])
         self.assertEqual(c._choices(catalog)[0][1], models[1])
-        for obj, key, value in [(usage, "active_sessions", 1), (usage, "remaining_ratio", 0.15),
+        for floor in (False, True, None, "0", -1, float("nan")):
+            with patch.dict(usage, reserve_floor=floor, remaining_ratio=0.01):
+                self.assertEqual(c._choices(catalog), [])
+        with patch.dict(usage, reserve_floor=0, remaining_ratio=0.01):
+            self.assertTrue(c._choices(catalog))
+        for obj, key, value in [(inv, "account_binding_sha256", True), (usage, "active_sessions", 1), (usage, "remaining_ratio", 0.15),
                                 (usage, "remaining_ratio", None), (usage, "remaining_ratio", True),
                                 (price, "credits_allowed", True), (price, "payg_fallback_allowed", True),
                                 (inv, "remote_usage_authenticated", False), (catalog, "catalog_fresh", False)]:

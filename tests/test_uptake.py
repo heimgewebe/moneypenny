@@ -118,6 +118,12 @@ class TestUptake(unittest.TestCase):
             guarded.checkout(s, pr)
         self.assertEqual(checkout.call_count, 2)
 
+    def test_account_id_is_not_a_flag(self):
+        one = u.OpenAIWork(work.run, work.task, work.envelope, 1)
+        self.assertTrue(one.owns(1))
+        self.assertFalse(one.owns(True))
+        self.assertFalse(one.owns(1.0))
+
     def test_pr(self):
         for rows in ([pr, pr], [dict(pr, user={"id": 17})],
                      [dict(pr, head=dict(pr["head"], repo={"full_name": "fork/penny"}))]):

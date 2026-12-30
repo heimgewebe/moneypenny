@@ -34,6 +34,7 @@ class LocalApproval:
 
     def request(self, obs, capabilities, workspace):
         if (obs.status != "ok" or obs.active_run_id is not None or not obs.observation_sha256
+                or type(obs.spec_revision) is not int or type(obs.next_claim_attempt) is not int
                 or obs.task_id != self.task or obs.spec_revision != self.revision
                 or obs.spec_sha256 != self.digest or obs.declared_state != "ready"
                 or obs.status_state not in (None, "ready") or obs.next_claim_attempt != self.attempt):
@@ -66,7 +67,8 @@ def _local(execution):
 
 def _check(grant, run, handoff, execution, keys, digest, workspace):
     rid = run["run_id"]
-    if not (run["task_id"] == grant.task and run["attempt"] == grant.attempt
+    if not (run["task_id"] == grant.task and type(run["attempt"]) is int and run["attempt"] == grant.attempt
+            and type(handoff["runtime_seconds"]) is int
             and run["worker_id"] == WORKER and run["task_sha256"] == digest
             and run["dispatch_request_id"] == rid + ":dispatch-1"
             and handoff["request_id"] == run["dispatch_request_id"]
@@ -119,7 +121,8 @@ def first(native, approval):
     if not rid:
         if obs.status != "ok":
             return {"action": "WAIT", "reason": "observation unavailable"}
-        if obs.spec_revision != approval.revision or obs.spec_sha256 != approval.digest:
+        if (type(obs.spec_revision) is not int or obs.spec_revision != approval.revision
+                or obs.spec_sha256 != approval.digest):
             return {"action": "WAIT", "reason": "TaskSpec changed"}
     # A moved frontier must not hide a receipt for a run already claimed.
     # Recover only against the exact operator-approved historical revision.
@@ -128,7 +131,7 @@ def first(native, approval):
         return {"action": "WAIT", "reason": "unsupported execution contract"}
     digest, keys, capabilities, workspace = native.contract(spec)
     if not rid:
-        if obs.next_claim_attempt != approval.attempt:
+        if type(obs.next_claim_attempt) is not int or obs.next_claim_attempt != approval.attempt:
             return {"action": "WAIT", "reason": "attempt exhausted"}
         request = approval.request(obs, capabilities, workspace)
         native.preflight(spec["execution"], workspace)

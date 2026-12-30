@@ -201,7 +201,7 @@ class Tests(unittest.TestCase):
         self.assertEqual((a.calls, b.reserved, m.calls), ([], 0, 0))
 
     def test_noncanonical_route_never_dispatches(self):
-        for offered, chosen in ((1, True), (True, 1), ("agent-a", True), ("", ""),
+        for offered, chosen in (([], []), ({}, {}), (1, True), (True, 1), ("agent-a", True), ("", ""),
                                 (" x", " x"), ("x ", "x "), ("a\nb", "a\nb")):
             with self.subTest(offered=offered, chosen=chosen):
                 r = Route(offered, "account-a", True, True, True)

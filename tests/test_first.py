@@ -64,7 +64,7 @@ class FirstPickup(TestCase):
         self.n.pickup.assert_not_called()
 
     def test_stale_spec_or_attempt(self):
-        for changed in [dict(spec_revision=3), dict(spec_sha256="b" * 64), dict(next_claim_attempt=2)]:
+        for changed in [dict(spec_revision=3), dict(spec_sha256="b" * 64), dict(next_claim_attempt=2), dict(next_claim_attempt=True)]:
             self.n.observe.return_value = replace(obs, **changed)
             self.assertEqual(first(self.n, approval)["action"], "WAIT")
         self.n.pickup.assert_not_called()
@@ -102,7 +102,7 @@ class FirstPickup(TestCase):
 
     def test_existing_unprepared_requires_same_identity(self):
         self.n.observe.return_value = replace(obs, active_run_id=rid)
-        for obj, change in [(self.run, {"attempt": 2}), (self.run, {"worker_id": "other"}),
+        for obj, change in [(self.run, {"attempt": 2}), (self.run, {"attempt": True}), (self.run, {"worker_id": "other"}),
                             (self.handoff, {"request_id": "another"}),
                             (self.handoff, {"argv": ["other"]}),
                             (self.handoff, {"resource_keys": []})]:

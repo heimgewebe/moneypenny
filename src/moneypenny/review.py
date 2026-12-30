@@ -55,7 +55,7 @@ class Revision:
                 and path == repo.parent / ".bureau-worktrees" / self.run
                 and path.resolve(strict=True) == path):
             raise ValueError("no live exclusive interactive assignment")
-        if not (pull["number"] == self.pr and pull["state"] == "open" and pull["draft"] is False
+        if not (type(pull["number"]) is int and pull["number"] == self.pr and pull["state"] == "open" and pull["draft"] is False
                 and pull["head"]["repo"]["full_name"] == self.repo == pull["base"]["repo"]["full_name"]
                 and pull["head"]["ref"] == run["workspace_branch"]
                 and pull["base"]["ref"] == "main" and pull["base"]["sha"] == self.base
@@ -364,7 +364,7 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
 
     path, generation, files = _bound_workspace(revision, expected_workspace)
     head, fingerprint, dirty = current_binding(path, revision.base)
-    if dirty or head != revision.head or (expected_diff is not None and fingerprint != expected_diff):
+    if dirty is not False or head != revision.head or (expected_diff is not None and fingerprint != expected_diff):
         raise ValueError("review requires a clean exact checkout")
     if not _launch_window(generation, _REVIEW_SECONDS):
         raise ReviewUnavailable("assignment too short for a new review")
