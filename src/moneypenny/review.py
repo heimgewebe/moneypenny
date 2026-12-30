@@ -306,7 +306,15 @@ def _require_operator_release():
         raise ValueError("use the active immutable Grabowski operator Python with -I")
 
 
-def first_review(revision: Revision, *, author: str, qualify=None, wait=False):
+def _bound_workspace(revision, expected):
+    live = _workspace(revision)
+    if expected is not None and live != expected:
+        raise ValueError("review assignment changed since wake")
+    return live
+
+
+def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
+                 expected_workspace=None, expected_diff=None):
     """Call only from an authorized operator. A result never authorizes merge."""
     _require_operator_release()
     from grabowski_agent_role import current_binding
@@ -315,9 +323,9 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False):
     from grabowski_decision_reviews import REVIEW_ROLE_LAUNCHER_PREFIX, resolve_registration_binding
     from grabowski_decision_reviews import review_role_provenance
 
-    path, generation, files = _workspace(revision)
+    path, generation, files = _bound_workspace(revision, expected_workspace)
     head, fingerprint, dirty = current_binding(path, revision.base)
-    if dirty or head != revision.head:
+    if dirty or head != revision.head or (expected_diff is not None and fingerprint != expected_diff):
         raise ValueError("review requires a clean exact checkout")
     route, prefix, account, pools = _select(author, qualify, files)
     prompt = ("Independently review this exact patch for correctness, authority, "
@@ -354,6 +362,9 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False):
         if (admission["admitted"] is not True or admission["matched_route_ids"] != [route]
                 or tuple(p["pool_id"] for p in admission["quota_pools"]) != pools):
             raise ValueError("native review admission denied")
+        _bound_workspace(revision, (path, generation, files))
+        if current_binding(path, revision.base) != (head, fingerprint, False):
+            raise ValueError("review source changed during admission")
 
     result = _reserved_review(pools, revision.run, preflight,
                               lambda: _submit(_bounded_start, argv, path, binding), wait=wait)

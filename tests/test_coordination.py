@@ -96,13 +96,28 @@ class Coordination(unittest.TestCase):
             scan.side_effect = [fresh(), fresh(), settled(), settled(), fresh(), settled()]
             for _ in range(3):
                 self.assertEqual(c.coordinate(r)["action"], "operator_acceptance_required")
-            review.assert_called_once_with(r, author="openai", wait=True)
+            review.assert_called_once_with(r, author="openai", wait=True,
+                                           expected_workspace=workspace, expected_diff="c" * 64)
             self.assertEqual(plan.call_count, 2)
             scan.side_effect = [fresh()]
             ws.side_effect = [workspace, (workspace[0], ["another"], 2)]
             with self.assertRaises(ValueError):
                 c.coordinate(r)
             self.assertEqual(review.call_count, 1)
+            changed = (workspace[0], ["replacement"], 2)
+            for scans, reads in [([fresh(), fresh()], [workspace, workspace, changed]),
+                                 ([settled()], [workspace, changed])]:
+                scan.side_effect = scans
+                ws.side_effect = reads
+                with self.assertRaises(ValueError):
+                    c.coordinate(r)
+            self.assertEqual(review.call_count, 1)
+
+    def test_review_entry_cannot_rebind_the_original_generation(self):
+        from moneypenny import review
+        with patch.object(review, "_workspace", return_value=(Path.cwd(), ["other"], 2)):
+            with self.assertRaisesRegex(ValueError, "since wake"):
+                review._bound_workspace(target(), (Path.cwd(), ["original"], 2))
 
     def test_ambiguous_prior_review_never_starts_another(self):
         for state in (dict(fresh(), errors=["missing"]), dict(fresh(), skipped_prelaunch_stub_count=1),

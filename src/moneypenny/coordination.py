@@ -207,13 +207,18 @@ def coordinate(revision: Revision):
         plan = _plan(revision, path, validate)
         result["plan"] = plan
         if plan["action"] != "REVIEW":
+            validate()
             return dict(result, action=plan["action"])
         validate()
         scan = observe(revision, fingerprint)
         if _review_state(scan) == "new":
-            dispatch = first_review(revision, author="openai", wait=True)
+            validate()
+            dispatch = first_review(revision, author="openai", wait=True,
+                                    expected_workspace=(path, generation, size),
+                                    expected_diff=fingerprint)
             result["dispatch"] = dispatch["action"]
             scan = observe(revision, fingerprint)
+    validate()
     state = _review_state(scan)
     return dict(result, action="reconcile" if state == "new" else state,
                 units=[x["unit"] for x in scan["attempts"]])
