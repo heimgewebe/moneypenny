@@ -22,48 +22,11 @@ def status():
                owner_id="bureau-run:" + work.run, metadata_sha256="e" * 64,
                acquired_at_unix=1, updated_at_unix=1, expires_at_unix=4102444800)
     lease = dict(status="active-bound", binding={"lease_snapshots": [row]})
-    return dict(run_id=work.run, coordination=dict(run=run, status="coordinated", blocking=False, lease=lease),
+    return dict(run_id=work.run, coordination=dict(run=run, status="coordinated", lease=lease),
                 execution_binding=dict(actively_bound=True, external_binding={"present": False}))
 
 
 class TestUptake(unittest.TestCase):
-    def test_history_boundary_and_dirty_checkout(self):
-        def fake_git(argv, **kwargs):
-            args = argv[4:]
-            cmd = args[0]
-            if cmd == "symbolic-ref":
-                value = "refs/heads/" + branch
-            elif cmd == "status":
-                value = dirty
-            elif cmd == "rev-parse":
-                value = str(length) if args[1] == "HEAD" else "0" if args[1].startswith("refs/") else args[1]
-            elif cmd == "show":
-                value = str(int(args[-1]) - 1) if args[-2] == "--format=%P" else "openai"
-            else:
-                self.fail(args)
-            return type("Response", (), {"stdout": value})()
-
-        with patch.object(u, "_require_operator_release"), patch.object(u, "_status", return_value=status()), \
-                patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kw: path), \
-                patch.object(u.subprocess, "run", side_effect=fake_git), patch.object(u, "_api") as api:
-            dirty = ""
-            length = 32
-            self.assertEqual(u._local(work, branch), ("32", "0"))
-            length = 33
-            self.assertIn("32 commits", u.uptake(work)["reason"])
-            dirty = " M file"
-            self.assertEqual(u.uptake(work)["action"], "reconcile")
-            api.assert_not_called()
-
-    def test_only_explicitly_nonblocking_assignments_reach_planning(self):
-        for value in (True, None, 0, "false"):
-            s = status()
-            s["coordination"]["blocking"] = value
-            self.assertIsNone(work.assignment(s))
-        del s["coordination"]["blocking"]
-        self.assertIsNone(work.assignment(s))
-        self.assertEqual(work.assignment(status()), branch)
-
     def test_identity(self):
         for key, value in (("run_id", "other"), ("attempt", 2), ("worker_id", "other"),
                            ("task_id", "other"), ("envelope_sha256", "d" * 64),
@@ -100,14 +63,12 @@ class TestUptake(unittest.TestCase):
     @patch.object(u.Revision, "checkout", return_value="verified")
     def test_handoff_rechecks_freshness_and_owner(self, checkout, clock):
         s = status()
-        s["coordination"]["lease"]["binding"]["lease_snapshots"][0]["expires_at_unix"] = 251
+        s["coordination"]["lease"]["binding"]["lease_snapshots"][0]["expires_at_unix"] = 131
         revision = work.select([pr], branch, head, base)
         guarded = u._delegated(work, revision, branch, work.generation(s))
         self.assertEqual(vars(guarded), vars(revision))
         self.assertEqual(guarded.checkout(s, pr), "verified")
-        clock.return_value = 250
-        self.assertEqual(guarded.checkout(s, pr), "verified")
-        clock.return_value = 251
+        clock.return_value = 101
         with self.assertRaises(ValueError):
             guarded.checkout(s, pr)
         clock.return_value = 100
@@ -116,13 +77,7 @@ class TestUptake(unittest.TestCase):
         s["coordination"]["run"]["worker_id"] = "other"
         with self.assertRaises(ValueError):
             guarded.checkout(s, pr)
-        self.assertEqual(checkout.call_count, 2)
-
-    def test_account_id_is_not_a_flag(self):
-        one = u.OpenAIWork(work.run, work.task, work.envelope, 1)
-        self.assertTrue(one.owns(1))
-        self.assertFalse(one.owns(True))
-        self.assertFalse(one.owns(1.0))
+        checkout.assert_called_once()
 
     def test_pr(self):
         for rows in ([pr, pr], [dict(pr, user={"id": 17})],

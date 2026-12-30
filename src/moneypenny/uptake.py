@@ -39,10 +39,9 @@ class OpenAIWork:
         binding = status["execution_binding"]
         if (status["run_id"] != self.run or run["run_id"] != self.run
                 or run["task_id"] != self.task or run["envelope_sha256"] != self.envelope
-                or run["worker_id"] != "grabowski-primary" or type(run["attempt"]) is not int
-                or run["attempt"] != 1):
+                or run["worker_id"] != "grabowski-primary" or run["attempt"] != 1):
             raise ValueError("assignment identity changed")
-        if (run["state"] != "assigned" or c["status"] != "coordinated" or c.get("blocking") is not False
+        if (run["state"] != "assigned" or c["status"] != "coordinated"
                 or c["lease"]["status"] != "active-bound"
                 or binding["actively_bound"] is not True
                 or binding["external_binding"]["present"] is not False):
@@ -64,12 +63,9 @@ class OpenAIWork:
                 or not all(type(row.get(k)) is int for k in
                            ("acquired_at_unix", "updated_at_unix", "expires_at_unix"))
                 or not 0 < row["acquired_at_unix"] <= row["updated_at_unix"]
-                <= time.time() < row["expires_at_unix"]):
+                <= time.time() < row["expires_at_unix"] - 30):
             raise ValueError("incomplete or expired lease generation")
         return [row.copy()]
-
-    def owns(self, account):
-        return type(account) is int and account == self.account
 
     def select(self, rows, branch, head, base):
         if not isinstance(rows, list) or len(rows) > 1:
@@ -77,7 +73,7 @@ class OpenAIWork:
         if not rows:
             return None
         row = rows[0]
-        if (not self.owns(row["user"]["id"]) or row["state"] != "open"
+        if (row["user"]["id"] != self.account or row["state"] != "open"
                 or row["base"]["repo"]["full_name"] != _REPO
                 or row["head"]["repo"]["full_name"] != _REPO
                 or row["base"]["ref"] != "main" or row["head"]["ref"] != branch):
@@ -98,10 +94,6 @@ def _status(run):
     return grabowski_bureau_pickup_status(run)
 
 
-class _LocalHold(ValueError):
-    """The checkout is changing or its delegation is not established."""
-
-
 def _local(work, branch):
     path = Path.home() / "repos/.bureau-worktrees" / work.run
     if path.resolve(strict=True) != path:
@@ -114,8 +106,6 @@ def _local(work, branch):
 
     if git("symbolic-ref", "HEAD") != "refs/heads/" + branch:
         raise ValueError("branch drift")
-    if git("status", "--porcelain", "--untracked-files=normal"):
-        raise _LocalHold("checkout has local changes")
     head = git("rev-parse", "HEAD")
     base = git("rev-parse", "refs/remotes/origin/main")
     if git("rev-parse", head + "^{tree}") == git("rev-parse", base + "^{tree}"):
@@ -130,14 +120,12 @@ def _local(work, branch):
         if len(parents) == 2 and parents[1] == base:
             if git("rev-parse", current + "^{tree}") == git("rev-parse", base + "^{tree}"):
                 return head, base
-            raise _LocalHold("merge contains undelegated changes")
+            return None
         if (len(parents) != 1 or git("show", "-s",
                 "--format=%(trailers:key=Penny-Author,valueonly)", current) != "openai"):
-            raise _LocalHold("commit outside delegation")
+            return None
         current = parents[0]
-    if current == base:
-        return head, base
-    raise _LocalHold("delegation history exceeds 32 commits")
+    return None
 
 
 def _delegated(work, revision, branch, generation):
@@ -147,7 +135,7 @@ def _delegated(work, revision, branch, generation):
     class DelegatedRevision(Revision):
         def checkout(self, status, pull):
             if (work.assignment(status) != branch or work.generation(status) != generation
-                    or not work.owns(pull["user"]["id"])):
+                    or pull["user"]["id"] != work.account):
                 raise ValueError("delegation changed during coordination")
             return super().checkout(status, pull)
 
@@ -195,13 +183,10 @@ def uptake(work: OpenAIWork):
     if branch is None:
         return {"action": "WAIT", "reason": "no active assignment"}
     generation = work.generation(before)
-    try:
-        local = _local(work, branch)
-    except _LocalHold as exc:
-        return {"action": "reconcile", "reason": str(exc)}
+    local = _local(work, branch)
     if not local:
         return {"action": "WAIT", "reason": "no delegated change"}
-    if not work.owns(_api("user")["id"]):
+    if _api("user")["id"] != work.account:
         raise ValueError("GitHub account changed")
     query = urlencode(dict(state="open", base="main", head="heimgewebe:" + branch, per_page=2))
     rows = _api("repos/" + _REPO + "/pulls?" + query)

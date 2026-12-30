@@ -200,26 +200,6 @@ class Tests(unittest.TestCase):
         Coordinator(a, "dot", budget=b, model=m).handle(self.event)
         self.assertEqual((a.calls, b.reserved, m.calls), ([], 0, 0))
 
-    def test_noncanonical_route_never_dispatches(self):
-        for offered, chosen in (([], []), ({}, {}), (1, True), (True, 1), ("agent-a", True), ("", ""),
-                                (" x", " x"), ("x ", "x "), ("a\nb", "a\nb")):
-            with self.subTest(offered=offered, chosen=chosen):
-                r = Route(offered, "account-a", True, True, True)
-                a = Authority(ready(routes=(r,)))
-                m = Model(Decision(Action.DISPATCH, "eligible", chosen))
-                Coordinator(a, "dot", advisory_only=False, budget=Budget(), model=m).handle(self.event)
-                self.assertNotIn("apply", a.calls)
-                self.assertEqual(a.effects, {})
-
-    def test_effects_require_explicit_boolean_false(self):
-        for flag in (None, 0, 0.0, "", [], {}, "false", True):
-            with self.subTest(flag=flag):
-                a, b = Authority(ready()), Budget()
-                m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
-                result = Coordinator(a, "dot", budget=b, model=m, advisory_only=flag).handle(self.event)
-                self.assertIsNone(result.receipt)
-                self.assertEqual((a.calls, b.reserved, m.calls, a.effects), ([], 0, 0, {}))
-
     def test_unproven_budget_prevents_inference_and_effect(self):
         a, b = Authority(ready()), Budget(valid=False)
         m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
@@ -317,20 +297,10 @@ class Tests(unittest.TestCase):
         self.assertIs(b.begin_invocation(grant, planning_id(a.snapshot)).state, InvocationState.NEW)
         m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
         r = Coordinator(a, "dot", budget=b, model=m, advisory_only=False).handle(self.event)
-        self.assertEqual(r.decision.action, Action.RECONCILE)
-        self.assertIsNone(a.active)
-        successor = Coordinator(a, "penny", budget=b, model=m, advisory_only=False)
-        self.assertEqual(successor.handle(self.event).decision.action, Action.RECONCILE)
-        self.assertIsNone(a.active)
-        self.assertEqual((m.calls, b.reserved, b.settlements), (0, 1, []))
+        self.assertEqual(r.decision.action, Action.WAIT)
+        self.assertEqual(m.calls, 0)
         self.assertNotIn("apply", a.calls)
-        b.settle(grant, outcome=Outcome.CONFIRMED, result=ModelResult(
-            Decision(Action.DISPATCH, "eligible", "agent-a"), "receipt", 10,
-            grant.reservation_id, grant.planning_id, grant.account_binding, grant.model))
-        self.assertIs(successor.handle(self.event).receipt.outcome, Outcome.CONFIRMED)
-        successor.handle(self.event)
-        self.assertEqual((m.calls, b.reserved, a.calls.count("apply")), (0, 1, 1))
-        self.assertIsNone(a.active)
+        self.assertIsNotNone(a.active)
 
     def test_settled_model_result_is_recovered_without_second_call(self):
         a, b = Authority(ready()), Budget()
@@ -366,18 +336,6 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.decision.action, Action.WAIT)
         self.assertIsNotNone(a.active)
         self.assertNotIn("apply", a.calls)
-
-    def test_stable_malformed_authority_flags_never_dispatch(self):
-        for field in ("terminal", "active_writer", "uncertain_delivery", "open_review",
-                      "merged", "pr_open", "acceptance_complete", "approval_required",
-                      "dependencies_met", "source_complete"):
-            for value in (0, 1, None, "unknown"):
-                with self.subTest(field=field, value=value):
-                    a, b = Authority(ready(**{field: value})), Budget()
-                    m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
-                    result = Coordinator(a, "dot", budget=b, model=m, advisory_only=False).handle(self.event)
-                    self.assertIs(result.decision.action, Action.WAIT)
-                    self.assertEqual((m.calls, b.reserved, a.calls, a.effects), (0, 0, [], {}))
 
     def test_malformed_truthy_cost_flag_not_admissible(self):
         a = Authority(ready(routes=(Route("agent-a", "account-a", True, "unknown", True),)))

@@ -187,6 +187,7 @@ class FirstPickup(TestCase):
     def test_guarded_dispatch_binds_receipt_and_revalidates_prepared_lease(self):
         native = Native.__new__(Native)
         native.audit_argv = Mock(return_value=self.cfg["argv"])
+        native.client = Mock()
         native.reg, native.v2, native._runtime = Mock(), Mock(), Mock()
         native._store, native.p, native.adapter, native.adapter_module = Mock(), Mock(), Mock(), Mock()
         native.registry, native.db, native.reader = Mock(), Mock(), Mock()
@@ -198,6 +199,9 @@ class FirstPickup(TestCase):
         send = native.v2.Dispatcher.return_value.dispatch_run
         send.return_value = {"dispatch": {"external_id": "native-id"}}
         native.dispatch_run(self.run, self.handoff, approval)
+        native.workspace.assert_called_once_with(self.run)
+        native.workspace.side_effect = AssertionError("Git inside validation")
+        native.verify.side_effect = AssertionError("registry probe inside validation")
         kwargs = send.call_args.kwargs
         self.assertIs(kwargs["recover_unstarted"], True)
         self.assertEqual(kwargs["expected_envelope_sha256"], self.run["envelope_sha256"])
@@ -212,6 +216,7 @@ class FirstPickup(TestCase):
         native.audit_argv.return_value = ["other"]
         with self.assertRaisesRegex(ValueError, "audit program changed"):
             kwargs["validate_prepared"]()
+        native.verify.side_effect = None
         native.adapter.recover.return_value = "other"
         with self.assertRaises(ValueError):
             kwargs["verify_receipt"]("native-id", self.handoff)
@@ -219,6 +224,21 @@ class FirstPickup(TestCase):
         native.adapter.recover.return_value = "native-id"
         kwargs["verify_receipt"]("native-id", self.handoff)
         native.check_receipt.assert_called_once_with("native-id", self.handoff)
+
+        # A concurrent preparation can roll back. Never turn a local
+        # validation failure into an uncertain send or another claim.
+        self.run.update(external_state=None, external_system=None)
+        native.audit_argv.return_value = self.cfg["argv"]
+        native.workspace.reset_mock()
+        def prepare(*args, **kw):
+            kw["validate_prepared"]()
+            raise ValueError("prepare aborted")
+        send.side_effect = prepare
+        with self.assertRaisesRegex(ValueError, "prepare aborted"):
+            native.dispatch_run(self.run, self.handoff, approval)
+        native.workspace.assert_not_called()
+        native._store.mark_dispatch_uncertain.assert_not_called()
+        native.adapter.dispatch.assert_not_called()
 
     def test_bad_observation_without_run(self):
         self.n.observe.return_value = replace(obs, status="failed")

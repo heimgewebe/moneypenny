@@ -46,10 +46,6 @@ class Wake:
             raise ValueError("wake must identify event and task")
 
 
-def _route_id(value: object) -> bool:
-    return type(value) is str and bool(value) and value.isprintable() and value == value.strip()
-
-
 @dataclass(frozen=True)
 class Route:
     route_id: str
@@ -62,7 +58,7 @@ class Route:
     @property
     def admissible(self) -> bool:
         return bool(
-            _route_id(self.route_id) and self.account_binding and self.available is True
+            self.route_id and self.account_binding and self.available is True
             and type(self.available_slots) is int and self.available_slots > 0
             and self.cost_excluded is True and self.owner_enabled is True
         )
@@ -300,20 +296,13 @@ def _unchanged(before: Snapshot, after: Snapshot) -> bool:
 
 def classify(snapshot: Snapshot) -> Decision | None:
     """Structure-known cases need no inference. None means judgment is useful."""
-    if any(type(flag) is not bool for flag in (
-        snapshot.terminal, snapshot.active_writer, snapshot.uncertain_delivery,
-        snapshot.open_review, snapshot.merged, snapshot.pr_open,
-        snapshot.acceptance_complete, snapshot.approval_required,
-        snapshot.dependencies_met, snapshot.source_complete,
-    )):
-        return Decision(Action.WAIT, "invalid authority flags")
     if snapshot.revision and (snapshot.uncertain_delivery or snapshot.active_writer):
         return Decision(Action.RECONCILE, "recover/read existing work before any dispatch")
     if snapshot.source_complete is not True or not snapshot.revision:
         return Decision(Action.WAIT, "canonical source or revision incomplete")
     if snapshot.terminal:
         return Decision(Action.WAIT, "canonical task is terminal")
-    if snapshot.dependencies_met is not True:
+    if not snapshot.dependencies_met:
         return Decision(Action.WAIT, "dependencies unresolved")
     if snapshot.approval_required:
         return Decision(Action.REPORT_BLOCKER, "native approval missing")
@@ -327,9 +316,7 @@ def classify(snapshot: Snapshot) -> Decision | None:
         return Decision(Action.RECONCILE, "review already active")
     if snapshot.state != "ready":
         return Decision(Action.WAIT, "task not ready")
-    if any(not isinstance(r, Route) or not _route_id(r.route_id) for r in snapshot.routes):
-        return Decision(Action.WAIT, "invalid execution route")
-    if len({r.route_id for r in snapshot.routes}) != len(snapshot.routes):
+    if len(set(r.route_id for r in snapshot.routes)) != len(snapshot.routes):
         return Decision(Action.WAIT, "ambiguous execution route")
     if (not isinstance(snapshot.planner_account, str) or not snapshot.planner_account
             or snapshot.planner_account != snapshot.planner_account.strip()):
@@ -347,7 +334,7 @@ def allowed(snapshot: Snapshot, decision: Decision) -> bool:
         return decision.action == fixed.action and decision.route_id is None
     if decision.action in (Action.WAIT, Action.REPORT_BLOCKER):
         return decision.route_id is None
-    if decision.action is not Action.DISPATCH or not _route_id(decision.route_id):
+    if decision.action is not Action.DISPATCH:
         return False
     return any(
         route.route_id == decision.route_id and _worker(snapshot, route)
@@ -384,7 +371,7 @@ class Coordinator:
         fixed = classify(snapshot)
 
         # Advisory mode never claims, reserves budget, invokes inference or writes.
-        if self.advisory_only is not False:
+        if self.advisory_only:
             return Result(fixed or Decision(Action.WAIT, "model judgment required"))
 
         # A previous owner may still hold the lease. Its durable intent
@@ -494,14 +481,8 @@ class Coordinator:
                     settled = False
                 if settled is not True:
                     return Result(Decision(Action.WAIT, "budget settlement uncertain"))
-            elif invocation.state is InvocationState.UNCERTAIN and invocation.result is None:
-                # The durable budget intent still excludes another call. This
-                # wake made no invocation. Release only its own task fence so
-                # a later wake can observe settlement of the original grant.
-                retain_fence = False
-                return Result(Decision(Action.RECONCILE, "prior model invocation requires recovery"))
             else:
-                return Result(Decision(Action.WAIT, "invalid model invocation state"))
+                return Result(Decision(Action.WAIT, "prior model invocation requires recovery"))
             retain_fence = False
             decision = model_result.decision
             if not isinstance(decision, Decision) or not allowed(current, decision):

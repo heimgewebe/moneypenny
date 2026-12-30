@@ -230,14 +230,28 @@ class Native:
             source=approval.source(), approved=True, reviewer=WORKER,
             reference=rid, task_id=approval.task, scope="agent_dispatch")
 
+        # Initial Git checks already ran in ready(). On a committed pending
+        # intent do them before the registration lock, but still let Bureau
+        # recover an existing receipt if the checkout no longer matches.
+        retry_error = None
+        if run["external_state"] == "dispatching" and not run["external_id"]:
+            try:
+                self.verify()
+                self.workspace(run)
+            except Exception as exc:
+                retry_error = exc
+
         def validate():
-            self.verify()
+            if retry_error is not None:
+                raise ValueError("prepared workspace changed") from retry_error
+            # This connection sees the committed pre-state. Bureau owns
+            # validation of the new row on its own writing connection.
+            self.client.pins.check_manifest()
             current = self.reader.run(rid)
             if (any(current[k] != run[k] for k in (
                     "external_state", "external_id", "worker_id", "envelope_sha256", "attempt"))
                     or self.v2.grabowski_handoff(self.reg, self.reader, rid) != handoff):
                 raise ValueError("assignment or frozen handoff changed")
-            self.workspace(run)
             # Never resume a prepared send on a different deployment. Receipt
             # lookup for work already registered does not need new admission.
             if handoff["argv"] != self.audit_argv():
