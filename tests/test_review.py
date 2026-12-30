@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from moneypenny.review import Revision, _require_operator_release, _reviewer, _submit
+from moneypenny.review import Revision, _automatic, _require_operator_release, _reviewer, _submit
 
 try:
     import grabowski_job_origin as origin
@@ -89,6 +89,41 @@ class ReviewTest(unittest.TestCase):
         self.assertNotIn("first_attempt_only", self.binding)
         for reply in [None, {}, {"unit": "unknown"}, {"unit": "grabowski-job-123456789abc"}]:
             self.assertEqual(_submit(lambda **kw: reply, [], ".", self.binding)["action"], "reconcile")
+
+    def test_native_fallback_only_before_registration(self):
+        def candidate(harness, provider):
+            return dict(route=harness + "-review", harness=harness, model="latest",
+                        effort="high", quota_pools=[harness], argv_prefix=[harness, "--model", "latest"],
+                        provider_family=provider, paid_only=False, review_only=True,
+                        execution_eligible_if_separately_authorized=True)
+        a, b = candidate("claude", "anthropic"), candidate("grok", "xai")
+        plan = dict(reviewers=[a], review_fallbacks=[b], review_task_class="independent-review",
+                    catalog_sha256="b" * 64, automatic_execution_authorized=True,
+                    external_review_selection_allowed=True, review_status="recommended")
+        pools = {key: dict(status="available", active_sessions=0, max_concurrency=1)
+                 for key in ("claude", "grok")}
+        prices = {key: dict(cost_mode="subscription_included", marginal_cost_usd=0, automatic_overage=False,
+                            credits_allowed=False, payg_fallback_allowed=False) for key in pools}
+        catalog = dict(validation=dict(valid=True, catalog_sha256=plan["catalog_sha256"]),
+                       state_status="current", catalog_fresh=True, state_available=True,
+                       automatic_execution_authorized=True, quota_pool_runtime=pools, quota_pools=prices)
+
+        def resolve(route):
+            item = next(x for x in (a, b) if x["route"] == route)
+            return dict(item, route_id=route, authority="advisory_only", automatic_patch_apply=False,
+                        catalog_sha256=plan["catalog_sha256"])
+
+        self.assertEqual(_automatic(catalog, plan, "openai", resolve)[0], a["route"])
+        self.assertEqual(_automatic(catalog, plan, "anthropic", resolve)[0], b["route"])
+        with patch.dict(plan, external_review_selection_allowed=False), self.assertRaises(ValueError):
+            _automatic(catalog, plan, "openai", resolve)
+        with self.assertRaises(ValueError):
+            _automatic(catalog, plan, "openai", lambda x: dict(resolve(x), paid_only=True))
+        pools["claude"]["active_sessions"] = 1
+        self.assertEqual(_automatic(catalog, plan, "openai", resolve)[0], b["route"])
+        pools["grok"]["status"] = "unknown"
+        with self.assertRaises(ValueError):
+            _automatic(catalog, plan, "openai", resolve)
 
     def test_subscription_and_picker(self):
         price = dict(cost_mode="subscription_included", marginal_cost_usd=0, automatic_overage=False,
