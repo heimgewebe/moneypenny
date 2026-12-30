@@ -157,44 +157,84 @@ def _read_only(prefix):
     )
 
 
-def _reserved_review(pools, run, preflight, submit):
-    """Serialize Penny submissions per native pool, including distinct PRs.
+_JOB_SECONDS = 900
+_START_SECONDS = 120
+_GRACE_SECONDS = 90
 
-    A single conservative slot per pool is intentional. Other clients still
-    need the native physical occupancy check. A lost response or process
-    leaves a bounded reservation covering the job's entire runtime.
+
+def _bounded_start(**request):
+    # Bound registration even if the native per-revision lock stalls. The
+    # operator still owns the durable unit, its timeout and any late receipt.
+    code = """import json, sys
+from pathlib import Path
+from grabowski_operator_core import grabowski_job_start
+request = json.load(sys.stdin)
+release = Path('/nix/var/nix/profiles/grabowski-operator').resolve(strict=True)
+if Path(sys.executable) != release / 'bin/python3':
+    raise ValueError('operator changed')
+job = grabowski_job_start(**request)
+print(json.dumps({key: job.get(key) for key in ('dispatch_outcome', 'unit')}))
+"""
+    reply = subprocess.run([sys.executable, "-I", "-B", "-c", code], check=True,
+                           timeout=_START_SECONDS, input=json.dumps(request),
+                           text=True, capture_output=True)
+    return json.loads(reply.stdout)
+
+
+def _reserved_review(pools, run, preflight, submit, *, wait):
+    """One conservative native slot per pool across Penny revisions.
+
+    Fast return and uncertain submissions retain a bounded lease. Only a
+    verified terminal job permits early release after submission.
     """
     from grabowski_operator_core import grabowski_job_status
     from grabowski_resources import acquire_resources, release_resources
 
     owner = "review:" + uuid.uuid4().hex
     keys = ["service:coding-agent-pool:" + key for key in sorted(pools)]
-    lease = acquire_resources(owner, keys, purpose=f"Bound review for {run}", ttl_seconds=1200)
-    release = True
+    required = _START_SECONDS + _JOB_SECONDS + _GRACE_SECONDS
+    lease = acquire_resources(owner, keys, purpose=f"Bound review for {run}", ttl_seconds=required + 120)
+    expiry = lease["expires_at_unix"]
+
+    def release():
+        try:
+            release_resources(owner, keys, expected_leases=lease["leases"])
+        except Exception as exc:
+            return type(exc).__name__
+
     try:
         preflight()
-        if lease["expires_at_unix"] - time.time() < 1080:
+        if expiry - time.time() < required:
             raise ValueError("review admission took too long")
-        release = False
-        result = submit()
-        if result["action"] != "observe":
-            return result
-        deadline = time.monotonic() + 910
-        while time.monotonic() < deadline:
-            try:
-                status = grabowski_job_status(result["unit"])
-                if (status["unit"] == result["unit"]
-                        and (status.get("finalization_receipt") or {}).get("valid") is True
-                        and status["final_status"] in ("succeeded", "failed", "cancelled", "timed_out")):
-                    release = True
-                    return result
-            except Exception:
-                break
-            time.sleep(5)
-        return dict(result, action="reconcile")
-    finally:
-        if release:
-            release_resources(owner, keys, expected_leases=lease["leases"])
+        _require_operator_release()
+    except Exception:
+        error = release()
+        if error:
+            print("review reservation release failed:", error, file=sys.stderr)
+        raise
+    result = submit()
+    if result["action"] != "observe":
+        return result
+    remaining = expiry - time.time() - 15
+    if remaining < _JOB_SECONDS:
+        return dict(result, action="reconcile", error="short lease after launch")
+    if not wait:
+        return result
+    deadline = time.monotonic() + min(_JOB_SECONDS + 10, remaining)
+    while time.monotonic() < deadline and time.time() < expiry - 15:
+        try:
+            status = grabowski_job_status(result["unit"])
+            if (status["unit"] == result["unit"]
+                    and (status.get("finalization_receipt") or {}).get("valid") is True
+                    and status["final_status"] in ("succeeded", "failed", "cancelled", "timed_out")):
+                error = release()
+                if error:
+                    return dict(result, action="reconcile", release_error=error)
+                return result
+        except Exception:
+            break
+        time.sleep(5)
+    return dict(result, action="reconcile")
 
 
 def _select(author, qualify, files, selected=None):
@@ -224,7 +264,7 @@ def _submit(start, argv, path, binding):
     # No retry on an exception, malformed acknowledgement, or missing job.
     # A supervisor recovering a lost response must read the native ledger.
     try:
-        job = start(argv=argv, cwd=str(path), runtime_seconds=900,
+        job = start(argv=argv, cwd=str(path), runtime_seconds=_JOB_SECONDS,
                     decision_review_binding={**binding, "first_attempt_only": True})
         unit = job["unit"]
         if (job.get("dispatch_outcome") == "started" and isinstance(unit, str)
@@ -266,14 +306,13 @@ def _require_operator_release():
         raise ValueError("use the active immutable Grabowski operator Python with -I")
 
 
-def first_review(revision: Revision, *, author: str, qualify=None):
+def first_review(revision: Revision, *, author: str, qualify=None, wait=False):
     """Call only from an authorized operator. A result never authorizes merge."""
     _require_operator_release()
     from grabowski_agent_role import current_binding
     from grabowski_coding_agent_router import claude_review_cost_defect, coding_agent_pre_dispatch_admission
     from grabowski_coding_agent_router_cli import claude_account_binding
     from grabowski_decision_reviews import REVIEW_ROLE_LAUNCHER_PREFIX, resolve_registration_binding
-    from grabowski_operator_core import grabowski_job_start
     from grabowski_decision_reviews import review_role_provenance
 
     path, generation, files = _workspace(revision)
@@ -315,10 +354,9 @@ def first_review(revision: Revision, *, author: str, qualify=None):
         if (admission["admitted"] is not True or admission["matched_route_ids"] != [route]
                 or tuple(p["pool_id"] for p in admission["quota_pools"]) != pools):
             raise ValueError("native review admission denied")
-        _require_operator_release()
 
     result = _reserved_review(pools, revision.run, preflight,
-                              lambda: _submit(grabowski_job_start, argv, path, binding))
+                              lambda: _submit(_bounded_start, argv, path, binding), wait=wait)
     return {**result, "binding": binding, "route": route, "run": revision.run}
 
 

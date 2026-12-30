@@ -134,7 +134,8 @@ class ReviewTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _automatic(catalog, plan, "xai", resolve)
 
-    def test_native_reservation_lifetime(self):
+    @patch("moneypenny.review._require_operator_release")
+    def test_native_reservation_lifetime(self, check):
         resources = Mock()
         core = Mock()
         lease = [{"resource_key": "service:coding-agent-pool:pool"}]
@@ -144,19 +145,42 @@ class ReviewTest(unittest.TestCase):
         submit = Mock(return_value=dict(action="observe", unit="u"))
         with patch.dict("sys.modules", grabowski_resources=resources, grabowski_operator_core=core):
             with self.assertRaises(ValueError):
-                _reserved_review(("pool",), "run", Mock(side_effect=ValueError), submit)
+                _reserved_review(("pool",), "run", Mock(side_effect=ValueError), submit, wait=True)
             submit.assert_not_called()
             self.assertEqual(resources.release_resources.call_count, 1)
-            self.assertEqual(_reserved_review(("pool",), "run", Mock(), submit)["action"], "observe")
+            self.assertEqual(_reserved_review(("pool",), "run", Mock(), submit, wait=True)["action"], "observe")
             owner, keys = resources.acquire_resources.call_args.args
             self.assertEqual(keys, ["service:coding-agent-pool:pool"])
             resources.release_resources.assert_called_with(owner, keys, expected_leases=lease)
             self.assertEqual(resources.release_resources.call_count, 2)
             core.grabowski_job_status.side_effect = TimeoutError
-            self.assertEqual(_reserved_review(("pool",), "run", Mock(), submit)["action"], "reconcile")
+            self.assertEqual(_reserved_review(("pool",), "run", Mock(), submit, wait=True)["action"], "reconcile")
             submit.return_value = dict(action="reconcile")
-            _reserved_review(("pool",), "run", Mock(), submit)
+            _reserved_review(("pool",), "run", Mock(), submit, wait=True)
             self.assertEqual(resources.release_resources.call_count, 2)
+
+            submit.return_value = dict(action="observe", unit="u")
+            self.assertEqual(_reserved_review(("pool",), "run", Mock(), submit, wait=False)["action"], "observe")
+            self.assertEqual(resources.release_resources.call_count, 2)
+            core.grabowski_job_status.side_effect = None
+            resources.release_resources.side_effect = OSError
+            result = _reserved_review(("pool",), "run", Mock(), submit, wait=True)
+            self.assertEqual(result, dict(action="reconcile", unit="u", release_error="OSError"))
+            with self.assertRaises(ValueError), patch("sys.stderr"):
+                _reserved_review(("pool",), "run", Mock(side_effect=ValueError), submit, wait=True)
+            with patch("moneypenny.review.time.time", side_effect=[0, 400]):
+                resources.acquire_resources.return_value = dict(leases=lease, expires_at_unix=1200)
+                result = _reserved_review(("pool",), "run", Mock(), submit, wait=True)
+                self.assertEqual(result["action"], "reconcile")
+                self.assertEqual(result["unit"], "u")
+
+    def test_registration_timeout_never_retries(self):
+        from moneypenny.review import _bounded_start
+        with patch("moneypenny.review.subprocess.run", side_effect=TimeoutError) as call:
+            result = _submit(_bounded_start, [], ".", self.binding)
+            self.assertEqual(result["action"], "reconcile")
+            call.assert_called_once()
+            self.assertEqual(call.call_args.kwargs["timeout"], 120)
 
     def test_subscription_and_picker(self):
         price = dict(cost_mode="subscription_included", marginal_cost_usd=0, automatic_overage=False,
