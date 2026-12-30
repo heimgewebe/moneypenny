@@ -84,7 +84,8 @@ class FirstPickup(TestCase):
 
     def test_workspace_drift_after_prepare(self):
         self.n.workspace.side_effect = ValueError
-        self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
+        self.assertEqual(first(self.n, approval)["action"], "NOT_SENT")
+        self.n.store.mark_dispatch_uncertain.assert_not_called()
         self.n.store.prepare_dispatch.assert_called_once()
         self.n.adapter.dispatch.assert_not_called()
 
@@ -139,10 +140,34 @@ class FirstPickup(TestCase):
 
     def test_revocation_after_prepare(self):
         self.n.check_prepared.side_effect = ValueError
-        self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
+        self.assertEqual(first(self.n, approval)["action"], "NOT_SENT")
         self.n.check_prepared.assert_called_once_with(self.run, self.handoff, self.n.ready.return_value)
         self.n.adapter.dispatch.assert_not_called()
-        self.n.store.mark_dispatch_uncertain.assert_called_once()
+        self.n.store.mark_dispatch_uncertain.assert_not_called()
+
+    def test_failed_identity_after_prepare(self):
+        self.n.verify.side_effect = [None, RuntimeError]
+        result = first(self.n, approval)
+        self.assertEqual(result["action"], "NOT_SENT")
+        self.assertTrue(result["prepared"] and result["reconciliation_required"])
+        self.n.store.mark_dispatch_uncertain.assert_not_called()
+        self.n.adapter.dispatch.assert_not_called()
+        self.n.observe.return_value = replace(obs, active_run_id=rid)
+        self.run.update(external_state="dispatching", external_system=SYSTEM)
+        self.n.adapter.recover.return_value = None
+        self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
+        self.n.adapter.dispatch.assert_not_called()
+
+    def test_survey_isolates_bad_rows(self):
+        native = Native.__new__(Native)
+        native.client, native.reader = Mock(), Mock()
+        native.client.full.return_value = dict(result=[
+            dict(task_id=t, effective_state="ready") for t in "ABCDE"])
+        native.reader.task_spec.side_effect = [
+            {}, dict(spec=None), ValueError(), dict(spec=dict(execution=None)),
+            dict(spec=dict(execution=self.cfg))]
+        self.assertEqual(native.survey(), dict(action="WAIT", ready=5, supported=1,
+                         invalid=4, reason="operator approval required"))
 
     def test_short_lease(self):
         native = Native.__new__(Native)

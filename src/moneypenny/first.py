@@ -49,6 +49,8 @@ class LocalApproval:
 
 
 def _local(execution):
+    if not isinstance(execution, dict):
+        return False
     args = execution.get("argv")
     seconds = execution.get("runtime_seconds")
     return (execution.get("mode") == SYSTEM and execution.get("policy") == "autonomous"
@@ -97,6 +99,13 @@ def _deliver(native, run, handoff):
             # Grabowski also fences prepared_task_leases at adoption.
             # Enforce our stricter runtime margin on the original generation.
             native.check_prepared(run, handoff, generation)
+        except Exception as exc:
+            # Bureau fences prepared operations against cancellation and
+            # retries. Surface a definite pre-send failure in the service
+            # journal. Never erase the intent or invent a second sender.
+            return dict(result, action="NOT_SENT", reason=type(exc).__name__,
+                        prepared=True, reconciliation_required=True)
+        try:
             sent = adapter.dispatch(handoff)
         except Exception as exc:
             # Even a timeout before the reply can mean a real invocation.

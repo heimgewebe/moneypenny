@@ -134,6 +134,39 @@ class ReviewTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _automatic(catalog, plan, "xai", resolve)
 
+    def test_account_and_cost_checks_precede_registration(self):
+        from moneypenny import review
+        router, cli, decision, role = Mock(), Mock(), Mock(), Mock()
+        path = Path("/review")
+        role.current_binding.return_value = (self.target.head, "b" * 64, False)
+        decision.REVIEW_ROLE_LAUNCHER_PREFIX = ["reviewer"]
+        decision.review_role_provenance.return_value = dict(review_route=dict(route_id="route"))
+        prefix = ["claude", "--model", "exact", "--effort", "high", "--permission-mode", "plan"]
+        selection = ("route", prefix, "account", ("claude-pro",))
+
+        def reserve(pools, run, preflight, submit, wait):
+            preflight()
+            return submit()
+
+        modules = dict(grabowski_agent_role=role, grabowski_coding_agent_router=router,
+                       grabowski_coding_agent_router_cli=cli, grabowski_decision_reviews=decision)
+        with patch.dict("sys.modules", modules), patch.object(review, "_require_operator_release"), \
+                patch.object(review, "_workspace", return_value=(path, [], 5)), \
+                patch.object(review, "_select", return_value=selection), \
+                patch.object(review, "_reserved_review", reserve), patch.object(review, "_submit") as send:
+            for defect, account in [("overage", "account"), (None, "other")]:
+                router.claude_review_cost_defect.return_value = defect
+                cli.claude_account_binding.return_value = account
+                with self.assertRaisesRegex(ValueError, "Claude subscription changed"):
+                    review.first_review(self.target, author="openai")
+                send.assert_not_called()
+            router.coding_agent_pre_dispatch_admission.assert_not_called()
+            cli.claude_account_binding.return_value = "account"
+            router.coding_agent_pre_dispatch_admission.return_value = {"admitted": False}
+            with self.assertRaisesRegex(ValueError, "native review admission denied"):
+                review.first_review(self.target, author="openai")
+            send.assert_not_called()
+
     def test_expired_review_measurement_only(self):
         from moneypenny.review import _free
         key = "claude-pro"

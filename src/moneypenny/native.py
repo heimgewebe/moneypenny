@@ -64,8 +64,17 @@ class Native:
     def survey(self):
         rows = self.client.full("frontier", "--resource", "repo.moneypenny")["result"]
         ready = [r["task_id"] for r in rows if r["effective_state"] == "ready"]
-        candidates = [i for i in ready if _local(self.reader.task_spec(i)["spec"]["execution"])]
-        return dict(action="WAIT", ready=len(ready), supported=len(candidates),
+        candidates = invalid = 0
+        for task in ready:
+            try:
+                execution = self.reader.task_spec(task)["spec"]["execution"]
+                if not isinstance(execution, dict):
+                    invalid += 1
+                elif _local(execution):
+                    candidates += 1
+            except (KeyError, TypeError, ValueError):
+                invalid += 1
+        return dict(action="WAIT", ready=len(ready), supported=candidates, invalid=invalid,
                     reason="operator approval required" if candidates else "no native executor contract")
 
     def observe(self, task):
