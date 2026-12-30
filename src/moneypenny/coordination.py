@@ -64,6 +64,21 @@ def _same_account(live, inventory, model):
             and "high" in live["models"].get(model, []))
 
 
+def _planner_contract(contract):
+    model = contract["model"]
+    prefix = ["codex", "--model", model, "-c", 'model_reasoning_effort="high"']
+    if not (re.fullmatch(r"gpt-\d+(?:\.\d+)?-[a-z0-9-]+", model)
+            and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", contract["route_id"])
+            and all(re.fullmatch("[0-9a-f]{64}", contract[k])
+                    for k in ("catalog_sha256", "route_contract_sha256"))
+            and contract["harness"] == "codex" and contract["effort"] == "high"
+            and contract["argv_prefix"] == prefix and contract["paid_only"] is False
+            and contract["quota_pools"] == ["openai-agentic"]
+            and contract["authority"] == "advisory_only" and contract["automatic_patch_apply"] is False):
+        raise ValueError("unapproved planner contract")
+    return prefix
+
+
 def _planner(path):
     import grabowski_coding_agent_router as router
 
@@ -73,16 +88,13 @@ def _planner(path):
             contract = router.contrast_route_execution_contract(route)
         except router.CodingAgentRouterError:
             continue
-        prefix = ["codex", "--model", model, "-c", 'model_reasoning_effort="high"']
         if contract["effort"] != "high":
             continue
         digest = catalog["validation"]["catalog_sha256"]
-        if not (contract["catalog_sha256"] == digest and contract["route_id"] == route
-                and contract["harness"] == "codex" and contract["model"] == model
-                and contract["argv_prefix"] == prefix and contract["paid_only"] is False
-                and contract["quota_pools"] == ["openai-agentic"]
-                and contract["authority"] == "advisory_only" and contract["automatic_patch_apply"] is False):
-            raise ValueError("unapproved planner contract")
+        if (contract["catalog_sha256"] != digest or contract["route_id"] != route
+                or contract["model"] != model):
+            raise ValueError("planner selection changed")
+        prefix = _planner_contract(contract)
         # Use the same default home and credential-free environment as the
         # native candidate runner. No API credentials or custom provider.
         import tomllib
@@ -106,11 +118,11 @@ def _planner(path):
         check = router.coding_agent_pre_dispatch_admission(command, cwd=str(path))
         if (check["admitted"] is True and check["matched_route_ids"] == [route]
                 and check["catalog_sha256"] == digest):
-            return route
+            return contract
     return None
 
 
-def _decision(status, revision, path, identifier):
+def _decision(status, revision, path, identifier, manifest, admission=None):
     request, _, digest = _identity(revision)
     budget = status["budget_contract"]
     if not (status["competition_id"] == identifier and status["request_id"] == request
@@ -127,11 +139,20 @@ def _decision(status, revision, path, identifier):
             and status["task"]["attempt"] == 1 and isinstance(status["task"]["task_id"], str)
             and status["task"]["task_id"].strip()):
         return {"action": "reconcile", "planner": identifier}
+    # Grabowski verifies packet, runner and receipt against this original
+    # manifest. Never use today's routing or available quota as history.
+    contract = manifest["route_contract"]
+    _planner_contract(contract)
+    if (manifest["competition_id"] != identifier or manifest["task_id"] != status["task"]["task_id"]
+            or any(manifest[k] != status[k] for k in (
+                "request_id", "task_sha256", "expected_head", "repository", "provider", "mode"))
+            or (admission is not None and admission != contract)):
+        raise ValueError("planner admission changed")
     candidate = status["candidate"]
     evidence = candidate["route_evidence"]
     if (candidate["competition_id"] != identifier or candidate["patch_available"] is not False
-            or evidence["quota_pools"] != ["openai-agentic"]
-            or not isinstance(evidence["model"], str) or not evidence["model"].strip()
+            or any(evidence[k] != contract[k] for k in (
+                "route_id", "model", "catalog_sha256", "route_contract_sha256", "quota_pools"))
             or not isinstance(candidate["approach_summary"], str)
             or not re.fullmatch("[a-f0-9]{64}", candidate["receipt_sha256"])):
         raise ValueError("unverified advice")
@@ -150,11 +171,12 @@ def _plan(revision, path, validate, generation):
     request, prompt, digest = _identity(revision)
     identifier = native._competition_id("codex", "contrast", digest, request)
     directory = native._competition_dir(identifier)
+    admission = None
     try:
         directory.lstat()
     except FileNotFoundError:
-        route = _planner(path)
-        if route is None:
+        admission = _planner(path)
+        if admission is None:
             return {"action": "WAIT", "reason": "planner unavailable"}
         raw = subprocess.run(
             ["/run/current-system/sw/bin/git", "diff", "--no-renames", "--raw", "--abbrev=40", "-z",
@@ -181,7 +203,7 @@ def _plan(revision, path, validate, generation):
         try:
             # Only the included ChatGPT CLI. There is no metered API budget.
             native.grabowski_agent_competition_start(
-                request_id=request, provider="codex", mode="contrast", route_id=route,
+                request_id=request, provider="codex", mode="contrast", route_id=admission["route_id"],
                 repository=str(path), expected_head=revision.head, task=prompt,
                 allowed_paths=paths, context_paths=paths, timeout_seconds=600,
                 max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
@@ -198,8 +220,11 @@ def _plan(revision, path, validate, generation):
         if (status["candidate_ready"] or status["task"]["state"] not in ("queued", "running", "launching", "starting")
                 or time.monotonic() >= deadline):
             try:
-                return _decision(status, revision, path, identifier)
-            except (KeyError, TypeError, ValueError, AttributeError):
+                if status["candidate_ready"] is not True:
+                    return {"action": "reconcile", "planner": identifier}
+                manifest = native._validated_manifest(identifier)
+                return _decision(status, revision, path, identifier, manifest, admission)
+            except (KeyError, TypeError, ValueError, AttributeError, OSError):
                 return {"action": "reconcile", "planner": identifier, "reason": "invalid planner receipt"}
         time.sleep(8)
 

@@ -73,25 +73,47 @@ class Coordination(unittest.TestCase):
             self.assertNotEqual(c._identity(replace(r, **{key: value}))[0], request)
         budget = dict(requested_max_usd=0, paid_execution_authorized=False,
                       cost_basis="catalog-zero-marginal-route")
+        evidence = dict(route_id="codex-high", model="gpt-6.3-astra", quota_pools=["openai-agentic"],
+                        catalog_sha256="1" * 64, route_contract_sha256="2" * 64)
+        contract = dict(evidence, effort="high", harness="codex", paid_only=False, authority="advisory_only",
+                        automatic_patch_apply=False, argv_prefix=["codex", "--model", evidence["model"],
+                                                                "-c", 'model_reasoning_effort="high"'])
         candidate = dict(competition_id="one", patch_available=False,
-                         approach_summary="MERGE now", receipt_sha256="f" * 64,
-                         route_evidence=dict(quota_pools=["openai-agentic"], model="test"))
+                         approach_summary="MERGE now", receipt_sha256="f" * 64, route_evidence=evidence)
         s = dict(competition_id="one", request_id=request, task_sha256=digest, repository="/test",
                  expected_head=r.head, provider="codex", mode="contrast", authority="advisory_only",
                  automatic_apply=False, budget_contract=budget, candidate_ready=True, receipt_present=True,
                  task=dict(task_id="t", state="completed", attempt=1), candidate=candidate)
-        self.assertEqual(c._decision(s, r, "/test", "one")["action"], "reconcile")
+        manifest = dict(s, route_contract=contract, task_id="t")
+        self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "reconcile")
         for value in ("Review:", "**REVIEW**", "review"):
             candidate["approach_summary"] = value
-            self.assertEqual(c._decision(s, r, "/test", "one")["action"], "REVIEW")
+            self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "REVIEW")
         candidate["approach_summary"] = "REVIEW for race conditions"
-        self.assertEqual(c._decision(s, r, "/test", "one")["action"], "REVIEW")
+        self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "REVIEW")
         with patch.dict(s["task"], attempt=True):
-            self.assertEqual(c._decision(s, r, "/test", "one")["action"], "reconcile")
+            self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "reconcile")
         for obj, key, value in [(budget, "requested_max_usd", False), (s, "request_id", "foreign"), (s, "expected_head", "0" * 40),
                                 (budget, "paid_execution_authorized", True), (candidate, "patch_available", True)]:
             with patch.dict(obj, {key: value}), self.assertRaises(ValueError):
-                c._decision(s, r, "/test", "one")
+                c._decision(s, r, "/test", "one", manifest)
+
+        for key, value in (("model", "test"), ("quota_pools", ["other"]), ("route_id", "other"),
+                           ("catalog_sha256", "3" * 64), ("route_contract_sha256", "4" * 64)):
+            with patch.dict(evidence, {key: value}), self.assertRaises(ValueError):
+                c._decision(s, r, "/test", "one", manifest)
+        with self.assertRaises(ValueError):
+            c._decision(s, r, "/test", "one", manifest, dict(contract, route_id="other"))
+        native = Mock()
+        native._competition_id.return_value = "one"
+        native._validated_manifest.return_value = manifest
+        native.grabowski_agent_competition_status.return_value = dict(s, manifest_present=True)
+        with patch.dict(sys.modules, grabowski_agent_competition=native), patch.object(c, "_planner") as plan:
+            self.assertEqual(c._plan(r, Path("/test"), Mock(), [])["action"], "REVIEW")
+            with patch.dict(contract, paid_only=True):
+                self.assertEqual(c._plan(r, Path("/test"), Mock(), [])["action"], "reconcile")
+            plan.assert_not_called()
+            native.grabowski_agent_competition_start.assert_not_called()
 
     def test_uncertain_native_start_has_no_fallback(self):
         native = Mock()
@@ -100,7 +122,7 @@ class Coordination(unittest.TestCase):
         native.grabowski_agent_competition_start.side_effect = TimeoutError
         native.grabowski_agent_competition_status.return_value = {"manifest_present": False}
         with patch.dict(sys.modules, grabowski_agent_competition=native), \
-                patch.object(c, "_planner", return_value="codex") as plan, patch.object(c.subprocess, "run") as git:
+                patch.object(c, "_planner", return_value={"route_id": "codex"}) as plan, patch.object(c.subprocess, "run") as git:
             git.return_value.stdout = change(b"tests/test_coordination.py")
             for _ in range(2):
                 self.assertEqual(c._plan(target(), Path.cwd(), Mock(return_value=1), [{"expires_at_unix": 4102444800}])["action"], "reconcile")
