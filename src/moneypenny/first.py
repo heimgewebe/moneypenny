@@ -90,21 +90,14 @@ def _deliver(native, run, handoff):
         if (run["state"] != "assigned" or run["external_id"] is not None
                 or run["external_system"] is not None or run["error"] is not None):
             return result
-        generation = native.ready(run, handoff)
+        # Complete all fallible Penny checks before consuming the single
+        # send right. Grabowski's prepared_task_leases checks the handoff
+        # and generation twice. adopt_bureau_execution atomically requires
+        # the same snapshots and at least runtime + 300 seconds remaining.
+        store = native.store
+        native.ready(run, handoff)
         # A lost prepare response or another winner exits before any send.
-        native.store.prepare_dispatch(rid, SYSTEM, handoff=handoff)
-        try:
-            native.verify()
-            native.workspace(run)
-            # Grabowski also fences prepared_task_leases at adoption.
-            # Enforce our stricter runtime margin on the original generation.
-            native.check_prepared(run, handoff, generation)
-        except Exception as exc:
-            # Bureau fences prepared operations against cancellation and
-            # retries. Surface a definite pre-send failure in the service
-            # journal. Never erase the intent or invent a second sender.
-            return dict(result, action="NOT_SENT", reason=type(exc).__name__,
-                        prepared=True, reconciliation_required=True)
+        store.prepare_dispatch(rid, SYSTEM, handoff=handoff)
         try:
             sent = adapter.dispatch(handoff)
         except Exception as exc:
@@ -137,14 +130,18 @@ def first(native, approval):
     if type(approval) is not LocalApproval:
         raise ValueError("operator delegation required")
     obs = native.observe(approval.task)
-    if (obs.status != "ok" or obs.spec_revision != approval.revision
-            or obs.spec_sha256 != approval.digest):
-        return {"action": "WAIT", "reason": "TaskSpec changed"}
-    spec = native.spec(approval)
+    rid = obs.active_run_id
+    if not rid:
+        if obs.status != "ok":
+            return {"action": "WAIT", "reason": "observation unavailable"}
+        if obs.spec_revision != approval.revision or obs.spec_sha256 != approval.digest:
+            return {"action": "WAIT", "reason": "TaskSpec changed"}
+    # A moved frontier must not hide a receipt for a run already claimed.
+    # Recover only against the exact operator-approved historical revision.
+    spec = native.spec(approval, historical=bool(rid))
     if not _local(spec["execution"]):
         return {"action": "WAIT", "reason": "unsupported execution contract"}
     digest, keys, capabilities, workspace = native.contract(spec)
-    rid = obs.active_run_id
     if not rid:
         if obs.next_claim_attempt != approval.attempt:
             return {"action": "WAIT", "reason": "attempt exhausted"}

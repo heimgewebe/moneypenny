@@ -82,12 +82,17 @@ class FirstPickup(TestCase):
         self.n.store.prepare_dispatch.assert_not_called()
         self.n.adapter.dispatch.assert_not_called()
 
-    def test_workspace_drift_after_prepare(self):
-        self.n.workspace.side_effect = ValueError
-        self.assertEqual(first(self.n, approval)["action"], "NOT_SENT")
-        self.n.store.mark_dispatch_uncertain.assert_not_called()
-        self.n.store.prepare_dispatch.assert_called_once()
+    def test_preflight_failure_does_not_consume_send_right(self):
+        self.n.ready.side_effect = [ValueError, None]
+        with self.assertRaises(ValueError):
+            first(self.n, approval)
+        self.n.store.prepare_dispatch.assert_not_called()
         self.n.adapter.dispatch.assert_not_called()
+        self.n.observe.return_value = replace(obs, active_run_id=rid)
+        self.assertEqual(first(self.n, approval)["action"], "BOUND")
+        self.n.pickup.assert_called_once()
+        self.n.store.prepare_dispatch.assert_called_once()
+        self.n.adapter.dispatch.assert_called_once()
 
     def test_existing_unprepared_requires_same_identity(self):
         self.n.observe.return_value = replace(obs, active_run_id=rid)
@@ -138,24 +143,18 @@ class FirstPickup(TestCase):
         self.n.adapter.dispatch.assert_not_called()
         self.n.pickup.assert_not_called()
 
-    def test_revocation_after_prepare(self):
-        self.n.check_prepared.side_effect = ValueError
-        self.assertEqual(first(self.n, approval)["action"], "NOT_SENT")
-        self.n.check_prepared.assert_called_once_with(self.run, self.handoff, self.n.ready.return_value)
-        self.n.adapter.dispatch.assert_not_called()
-        self.n.store.mark_dispatch_uncertain.assert_not_called()
+    def test_bad_observation_without_run(self):
+        self.n.observe.return_value = replace(obs, status="failed")
+        self.assertEqual(first(self.n, approval)["reason"], "observation unavailable")
+        self.n.pickup.assert_not_called()
 
-    def test_failed_identity_after_prepare(self):
-        self.n.verify.side_effect = [None, RuntimeError]
-        result = first(self.n, approval)
-        self.assertEqual(result["action"], "NOT_SENT")
-        self.assertTrue(result["prepared"] and result["reconciliation_required"])
-        self.n.store.mark_dispatch_uncertain.assert_not_called()
-        self.n.adapter.dispatch.assert_not_called()
-        self.n.observe.return_value = replace(obs, active_run_id=rid)
+    def test_recover_original_after_spec_change(self):
+        self.n.observe.return_value = replace(obs, active_run_id=rid, spec_revision=3,
+                                              spec_sha256="e" * 64, status="failed")
         self.run.update(external_state="dispatching", external_system=SYSTEM)
-        self.n.adapter.recover.return_value = None
-        self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
+        self.assertEqual(first(self.n, approval)["action"], "BOUND")
+        self.n.spec.assert_called_once_with(approval, historical=True)
+        self.n.pickup.assert_not_called()
         self.n.adapter.dispatch.assert_not_called()
 
     def test_survey_isolates_bad_rows(self):
@@ -184,16 +183,9 @@ class FirstPickup(TestCase):
                               lease=dict(status="active-bound", binding=binding)))
         with self.assertRaises(ValueError):
             native.ready(dict(self.run, reservations=[1]), self.handoff)
-
-        current = dict(self.run, reservations=[1], external_state="dispatching", external_system=SYSTEM)
-        status = native.p.grabowski_bureau_pickup_status.return_value
-        status["coordination"]["run"] = current
-        status["execution_binding"]["actively_bound"] = False
         with patch("moneypenny.native.time.time", return_value=100):
             binding["min_expires_at_unix"] = 580
             with self.assertRaises(ValueError):
-                native.check_prepared(self.run, self.handoff, snapshots)
+                native.ready(self.run, self.handoff)
             binding["min_expires_at_unix"] += 1
-            with self.assertRaises(ValueError):
-                native.check_prepared(self.run, self.handoff, [{"owner": "new"}])
-            native.check_prepared(self.run, self.handoff, snapshots)
+            native.ready(self.run, self.handoff)

@@ -80,9 +80,10 @@ class Native:
     def observe(self, task):
         return self.client.snapshot(task)
 
-    def spec(self, approval):
-        row = self.reader.task_spec(approval.task)
-        if (row["revision"] != approval.revision or row["spec_sha256"] != approval.digest
+    def spec(self, approval, *, historical):
+        row = (self.reader.task_spec_by_digest(approval.task, approval.digest)
+               if historical else self.reader.task_spec(approval.task))
+        if (not row or row["revision"] != approval.revision or row["spec_sha256"] != approval.digest
                 or row["spec"]["id"] != approval.task):
             raise ValueError("TaskSpec changed")
         return row["spec"]
@@ -177,29 +178,12 @@ class Native:
             raise ValueError("checkout no longer matches the original workspace intent")
 
     def ready(self, run, handoff):
-        self.workspace(run)
         self.preflight(handoff, False)
         status = self.p.grabowski_bureau_pickup_status(run["run_id"])
         if status["execution_binding"]["actively_bound"] is not True:
             raise ValueError("execution binding inactive")
         self.verify()
-        return self._leases(run, handoff, status)
-
-    def check_prepared(self, run, handoff, generation):
-        status = self.p.grabowski_bureau_pickup_status(run["run_id"])
-        # Before the first acknowledgement the external ID must be absent.
-        # Grabowski verifies worker and heartbeat in prepared_task_leases.
-        current = status["coordination"]["run"]
-        if (current["run_id"] != run["run_id"] or current["state"] != "assigned"
-                or current["worker_id"] != WORKER or current["error"] is not None
-                or current["external_state"] != "dispatching" or current["external_id"] is not None
-                or current["external_system"] != "grabowski-task" or not current["reservations"]
-                or current["dispatch_request_id"] != handoff["request_id"]
-                or self._leases(run, handoff, status) != generation):
-            raise ValueError("prepared lease changed")
-
-    @staticmethod
-    def _leases(run, handoff, status):
+        self.workspace(run)
         coord = status["coordination"]
         lease = coord["lease"]
         binding = lease["binding"]
@@ -211,7 +195,6 @@ class Native:
                 or binding["lease_snapshots"] != coord["stored_lease_binding"]["lease_snapshots"]
                 or binding["min_expires_at_unix"] <= time.time() + handoff["runtime_seconds"] + 300):
             raise ValueError("executor lease not current")
-        return binding["lease_snapshots"]
 
     def check_receipt(self, external, handoff):
         expected = self.adapter_module._bureau_operation_identity(handoff)
