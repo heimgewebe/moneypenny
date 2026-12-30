@@ -119,6 +119,10 @@ class Coordination(unittest.TestCase):
         native = Mock()
         native._competition_dir.return_value.lstat.side_effect = [FileNotFoundError(), None]
         native._competition_id.return_value = "one"
+        from contextlib import nullcontext
+        native._competition_task_resource_keys.return_value = ["a", "b"]
+        guard = native.tasks.resources.require_bureau_competition_lease
+        guard.return_value = nullcontext()
         native.grabowski_agent_competition_start.side_effect = TimeoutError
         native.grabowski_agent_competition_status.return_value = {"manifest_present": False}
         with patch.dict(sys.modules, grabowski_agent_competition=native), \
@@ -128,6 +132,20 @@ class Coordination(unittest.TestCase):
                 self.assertEqual(c._plan(target(), Path.cwd(), Mock(return_value=1), [{"expires_at_unix": 4102444800}])["action"], "reconcile")
             plan.assert_called_once()
             native.grabowski_agent_competition_start.assert_called_once()
+            guard.assert_called_once_with({"expires_at_unix": 4102444800}, repo=target().repo,
+                                          workspace=Path.cwd(), runtime_seconds=780, keys=["a", "b"])
+
+    def test_planner_refuses_unguarded_operator(self):
+        native = Mock()
+        native._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        native.tasks.resources.require_bureau_competition_lease = None
+        with patch.dict(sys.modules, grabowski_agent_competition=native), \
+                patch.object(c, "_planner", return_value={"route_id": "codex"}), \
+                patch.object(c.subprocess, "run") as git:
+            git.return_value.stdout = change(b"tests/test_coordination.py")
+            result = c._plan(target(), Path.cwd(), Mock(return_value=1), [{"expires_at_unix": 4102444800}])
+            self.assertEqual(result["action"], "WAIT")
+            native.grabowski_agent_competition_start.assert_not_called()
 
     def test_short_lease_only_allows_readback(self):
         native = Mock()

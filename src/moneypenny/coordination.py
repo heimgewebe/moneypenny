@@ -198,15 +198,25 @@ def _plan(revision, path, validate, generation):
                 return {"action": "operator_scope_required", "reason": "review context exceeds file limit"}
             paths.append("src/moneypenny/review.py")
         validate()
-        if not _launch_window(generation, 610 + 30):
+        # The native task reserves its timeout plus 180s. Existing receipts
+        # bypass this start path, including during an operator upgrade.
+        if not _launch_window(generation, 600 + 180):
             return {"action": "WAIT", "reason": "assignment too short for a new plan"}
+        resources = getattr(getattr(native, "tasks", None), "resources", None)
+        guard = getattr(resources, "require_bureau_competition_lease", None)
+        if not callable(guard):
+            return {"action": "WAIT", "reason": "operator lacks conditional planner admission"}
         try:
-            # Only the included ChatGPT CLI. There is no metered API budget.
-            native.grabowski_agent_competition_start(
-                request_id=request, provider="codex", mode="contrast", route_id=admission["route_id"],
-                repository=str(path), expected_head=revision.head, task=prompt,
-                allowed_paths=paths, context_paths=paths, timeout_seconds=600,
-                max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
+            keys = native._competition_task_resource_keys(identifier, dict(
+                repository=str(path), expected_head=revision.head,
+                task_sha256=digest, provider="codex", mode="contrast"))
+            with guard(generation[0], repo=revision.repo, workspace=path,
+                       runtime_seconds=600 + 180, keys=keys):
+                native.grabowski_agent_competition_start(
+                    request_id=request, provider="codex", mode="contrast", route_id=admission["route_id"],
+                    repository=str(path), expected_head=revision.head, task=prompt,
+                    allowed_paths=paths, context_paths=paths, timeout_seconds=600,
+                    max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
         except Exception as exc:
             return {"action": "reconcile", "planner": identifier, "error": type(exc).__name__}
     deadline = time.monotonic() + 610
