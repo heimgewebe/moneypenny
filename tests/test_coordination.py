@@ -17,12 +17,22 @@ def fresh():
 
 
 def settled():
-    item = dict(unit="real-unit", classification="pass", verdict="PASS_THIS_REVISION",
+    item = dict(unit="grabowski-job-123456abcdef", slot="claude", terminal=True, terminal_status="succeeded",
+                review_role_verified=True, review_route_verified=True, diff_identity_deferred=False,
+                review_role_receipt_sha256="b" * 64, classification="pass", verdict="PASS_THIS_REVISION",
                 independence_verified=True, review_provider_family="anthropic", material_findings=0)
     return dict(status="settled", attempt_count=1, attempts=[item], errors=[])
 
 
 class Coordination(unittest.TestCase):
+    def test_mismatched_account_or_model_is_not_admitted(self):
+        inv = dict(account_binding_sha256="a" * 64)
+        live = dict(inv, models={"m": ["high"]}, remote_usage_authenticated=True, no_thread_request_sent=True)
+        self.assertTrue(c._same_account(live, inv, "m"))
+        self.assertFalse(c._same_account(live, inv, "other"))
+        self.assertFalse(c._same_account(dict(live, account_binding_sha256="b" * 64), inv, "m"))
+        self.assertFalse(c._same_account(dict(live, remote_usage_authenticated=False), inv, "m"))
+
     def test_priority_and_floor(self):
         pool = "openai-agentic"
         price = dict(cost_mode="subscription_included", marginal_cost_usd=0, automatic_overage=False,
@@ -144,5 +154,14 @@ class Coordination(unittest.TestCase):
                       dict(fresh(), status="blocked"), dict(settled(), attempt_count=2)):
             self.assertEqual(c._review_state(state), "reconcile")
         state = settled()
+        item = state["attempts"][0]
+        for key in list(item):
+            with patch.dict(item):
+                del item[key]
+                self.assertEqual(c._review_state(state), "reconcile")
+        for key, value in [("classification", "unknown"), ("review_provider_family", None),
+                           ("material_findings", False), ("review_role_verified", False)]:
+            with patch.dict(item, {key: value}):
+                self.assertEqual(c._review_state(state), "reconcile")
         state["attempts"][0]["classification"] = "material_reject"
         self.assertEqual(c._review_state(state), "rework")

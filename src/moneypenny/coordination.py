@@ -56,6 +56,12 @@ def _choices(catalog):
     return sorted(choices, reverse=True)
 
 
+def _same_account(live, inventory, model):
+    return (live["remote_usage_authenticated"] is True and live["no_thread_request_sent"] is True
+            and live["account_binding_sha256"] == inventory["account_binding_sha256"]
+            and "high" in live["models"].get(model, []))
+
+
 def _planner(path):
     import grabowski_coding_agent_router as router
 
@@ -83,9 +89,15 @@ def _planner(path):
             config = tomllib.loads(settings.read_text())
             if config.get("model_provider", "openai") != "openai" or config.get("profile"):
                 raise ValueError("unverified provider configuration")
-        login = subprocess.run(["codex", "login", "status"], cwd=path, capture_output=True,
-                               timeout=15, env={k: os.environ[k] for k in ("PATH", "HOME")})
-        if login.returncode or (login.stdout + login.stderr).strip() != b"Logged in using ChatGPT":
+        from grabowski_codex_preflight import _check_protocol, CodexPreflightDenied
+        try:
+            live = _check_protocol(
+                ["/run/current-system/sw/bin/env", "-i", "HOME=" + os.environ["HOME"],
+                 "PATH=" + os.environ["PATH"], "codex", "app-server"],
+                model=None, effort=None)
+        except CodexPreflightDenied:
+            return None
+        if not _same_account(live, catalog["review_model_inventory"]["codex"], model):
             return None
         command = prefix + ["exec", "--sandbox", "read-only", "--ephemeral",
                             "--skip-git-repo-check", "--color", "never", "-"]
@@ -172,13 +184,19 @@ def _review_state(scan):
             and scan["skipped_prelaunch_stub_count"] == 0):
         return "new"
     for item in scan["attempts"]:
-        if item["classification"] == "material_reject":
+        if item.get("classification") == "material_reject":
             return "rework"
     if (scan["status"] == "settled" and not scan["errors"] and scan["attempt_count"] == 1
             and len(scan["attempts"]) == 1):
         item = scan["attempts"][0]
-        if (item["independence_verified"] is True and item["verdict"] == "PASS_THIS_REVISION"
-                and item["review_provider_family"] != "openai" and item["material_findings"] == 0):
+        if (item.get("classification") == "pass" and item.get("verdict") == "PASS_THIS_REVISION"
+                and item.get("terminal") is True and item.get("terminal_status") == "succeeded"
+                and item.get("review_provider_family") == "anthropic" and item.get("slot") == "claude"
+                and item.get("review_role_verified") is True and item.get("review_route_verified") is True
+                and item.get("independence_verified") is True and item.get("diff_identity_deferred") is False
+                and type(item.get("material_findings")) is int and item["material_findings"] == 0
+                and re.fullmatch("grabowski-job-[a-f0-9]{12}", item.get("unit") or "")
+                and re.fullmatch("[a-f0-9]{64}", item.get("review_role_receipt_sha256") or "")):
             return "operator_acceptance_required"
     return "reconcile"
 
@@ -221,4 +239,4 @@ def coordinate(revision: Revision):
     validate()
     state = _review_state(scan)
     return dict(result, action="reconcile" if state == "new" else state,
-                units=[x["unit"] for x in scan["attempts"]])
+                units=[x["unit"] for x in scan["attempts"] if x.get("unit")])
