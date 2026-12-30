@@ -37,6 +37,10 @@ class NativeReads(Portfolio):
         assert args == ("run", RUN, "--progress")
         return dict(self.run)
 
+    def commit(self, repo, oid):
+        assert repo == "example/repo"
+        return {"sha": oid, "parents": [{"sha": SHA}]}
+
     def pull(self, repo, number):
         assert (repo, number) == ("example/repo", 12)
         self.pull_calls += 1
@@ -277,6 +281,7 @@ class TestPortfolio(unittest.TestCase):
             with self.subTest(status=status):
                 routes[1]["runtime_admission"]["status"] = status
                 self.assertEqual(checks(), ["FIRST"])
+                self.assertEqual(capacity_window(order, catalog)["status"], "partial")
                 with self.assertRaises(ValueError):
                     parse_native_catalog(catalog)
         routes[1] = writer("other", "b")
@@ -291,6 +296,8 @@ class TestPortfolio(unittest.TestCase):
                 report = capacity_window(order, catalog)
                 self.assertEqual(report["scope_checks"], ["FIRST"])
                 self.assertNotIn("b", report["observed_free"])
+                self.assertEqual(report["status"], "partial")
+                self.assertEqual(report["excluded_routes"], 1)
         pools["a"]["parent_pool"] = pools["b"]["parent_pool"] = "p"
         self.assertEqual(checks(), ["FIRST"])
         pools["p"]["credits_allowed"] = True
@@ -338,12 +345,14 @@ class TestPortfolio(unittest.TestCase):
         offline = dict(route, route="offline", quota_pools=[],
                        runtime_admission={"status": "unavailable"})
         catalog["models"].append(dict(provider_family="other", routes=[offline]))
-        self.assertEqual(capacity_window(ordered, catalog), r)
+        self.assertEqual(capacity_window(ordered, catalog), dict(r, status="partial", excluded_routes=1))
         with self.assertRaises(ValueError):
             parse_native_catalog(catalog)
         offline["runtime_admission"]["status"] = "available"
         with self.assertRaises(ValueError):
             parse_native_catalog(catalog)
+        self.assertEqual(capacity_window(ordered, catalog), dict(r, status="partial", excluded_routes=1))
+        offline.update(quota_pools=["shared"], runtime_admission={"status": "unavailable"})
         self.assertEqual(capacity_window(ordered, catalog), r)
         offline.update(route="one", runtime_admission={"status": "unavailable"})
         with self.assertRaises(ValueError):
@@ -428,6 +437,7 @@ class TestPortfolio(unittest.TestCase):
     def test_effective_head_and_check_observations(self):
         p = NativeReads()
         p.run["pr_head_successor_sha"] = p.pr["headRefOid"] = "c" * 40
+        p.commit = Mock(return_value={"sha": "b" * 40, "parents": [{"sha": "c" * 40}]})
         p.pr["statusCheckRollup"] = [{"state": "SUCCESS"}, {"conclusion": "FAILURE"},
                                     {"status": "QUEUED"}, {}]
         result = p.scan()
@@ -438,7 +448,11 @@ class TestPortfolio(unittest.TestCase):
         self.assertFalse(result["verification"]["acceptance_written"])
         self.assertEqual(result["criteria"], {"live": "unknown"})
         p.pr.update(state="OPEN", mergeCommit=None)
-        self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
+        open_pr = p.scan()
+        self.assertIs(open_pr["decision"]["action"], Action.REVIEW)
+        self.assertEqual(open_pr["bound_head"], SHA)
+        self.assertEqual(open_pr["effective_head"], "c" * 40)
+        p.commit.assert_called_once()
         p.run["pr_head_successor_sha"] = "bad"
         self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
 
@@ -527,3 +541,80 @@ class TestPortfolio(unittest.TestCase):
         self.assertEqual(result["run_id"], RUN)
         self.assertIs(result["decision"]["action"], Action.VERIFY)
         self.assertEqual(p.pull_calls, 2)
+
+    def test_merge_requires_exact_commit_or_direct_parent(self):
+        for successor in (None, SHA, "c" * 40):
+            p = NativeReads()
+            if successor is not None:
+                p.run["pr_head_successor_sha"] = successor
+                p.pr["headRefOid"] = successor
+            head = p.pr["headRefOid"]
+            merge = "b" * 40
+            for obj in ({"sha": merge, "parents": [{"sha": "d" * 40}]},
+                        {"sha": "e" * 40, "parents": [{"sha": head}]},
+                        {"sha": merge, "parents": None}, {"sha": merge, "parents": []}):
+                p.commit = Mock(return_value=obj)
+                r = p.scan()
+                self.assertIs(r["decision"]["action"], Action.RECONCILE)
+                self.assertNotIn("verification", r)
+            p.commit = Mock(return_value={"sha": merge, "parents": [{"sha": SHA}, {"sha": head}]})
+            r = p.scan()
+            self.assertIs(r["decision"]["action"], Action.VERIFY)
+            self.assertEqual(r["pr"]["merge_relation"], "direct_parent")
+            self.assertEqual((r["bound_head"], r["pr"]["head"]), (SHA, head))
+            p.pr["mergeCommit"] = {"oid": head}
+            self.assertEqual(p.scan()["pr"]["merge_relation"], "identical")
+            p.pr["mergeCommit"] = None
+            self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
+            p.commit.assert_called_once()
+
+    def test_later_push_and_old_merge_never_verify(self):
+        p = NativeReads()
+        p.run["pr_head_successor_sha"] = p.pr["headRefOid"] = "c" * 40
+        self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
+        p.run["pr_head_successor_sha"] = p.pr["mergeCommit"]["oid"]
+        self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
+
+    def test_head_hint_through_pinned_native_page_parser(self):
+        import json
+        from moneypenny.bureau import parse_events
+        p = NativeReads()
+        p.pr["headRefOid"] = "c" * 40
+        p.client.snapshot.return_value = SimpleNamespace(active_run_id=RUN, successor_event_id=7)
+        page = dict(schema_version=1, kind="bureau.coordination_events", status="ok",
+                    source=dict(system="bureau", package_version="0.2.1", state_schema_version=7),
+                    read_only=True, dispatch_authorized=False, does_not_establish=["acceptance_completion"],
+                    after_event_id=6, limit=1, through_event_id=7, high_water_event_id=22,
+                    next_after_event_id=7, next_anchor_sha256="b" * 64, anchor_verified=False,
+                    filtered_count=0, has_more=False,
+                    events=[dict(event_id=7, event_type="pr-head-successor-bound", task_id=T, run_id=RUN)])
+        def read(cursor):
+            self.assertEqual(cursor, Cursor(after=6, through=7, limit=1))
+            return parse_events(json.dumps(dict(schema_version=1, result=page)), cursor, 0)
+        p.client.events.side_effect = read
+        self.assertEqual(p.scan()["successor_event_id"], 7)
+        for bad in (dict(anchor_verified=True), dict(through_event_id=8, has_more=True)):
+            original = page.copy()
+            page.update(bad)
+            result = p.scan()
+            self.assertNotIn("successor_event_id", result)
+            self.assertIs(result["decision"]["action"], Action.RECONCILE)
+            page = original
+
+    def test_targeted_review_exit_is_distinct_from_hold(self):
+        from unittest.mock import patch
+        from moneypenny.__main__ import main
+        p = NativeReads()
+        p.pr.update(state="OPEN", mergeCommit=None)
+        with patch("sys.argv", ["moneypenny", "watch", "--bureau", "/bin/bureau", "--state", "/state",
+                                "--bureau-sha256", "a" * 64, "--bureau-commit", SHA,
+                                "--package-sha256", "b" * 64, "--gh", "/bin/gh", "--portfolio",
+                                "--once", "--verify-run", RUN]), patch("builtins.print"), \
+                patch("moneypenny.__main__.Portfolio", return_value=p):
+            self.assertEqual(main(), 3)
+            p.pr["isDraft"] = True
+            self.assertEqual(main(), 1)
+            p.pr.update(isDraft=False, state="MERGED", mergeCommit={"oid": SHA})
+            self.assertEqual(main(), 0)
+            p.row["last_run"] = "not-ours"
+            self.assertEqual(main(), 2)

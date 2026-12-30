@@ -65,7 +65,8 @@ def _zero_policy(pool: dict) -> bool:
             and pool["marginal_cost_usd"] == 0)
 
 
-def parse_native_catalog(document: dict, *, available_only: bool = False) -> tuple[RouteObservation, ...]:
+def parse_native_catalog(document: dict, *, available_only: bool = False,
+                         invalid_routes: list[str] | None = None) -> tuple[RouteObservation, ...]:
     """Project only bounded route metadata from the existing Grabowski catalog."""
     d = _object(document)
     if d.get("schema_version") != 2 or _object(d.get("validation")).get("valid") is not True:
@@ -102,6 +103,8 @@ def parse_native_catalog(document: dict, *, available_only: bool = False) -> tup
                 item = _route_observation(route, rid, provider, pools, current)
             except ValueError:
                 if available_only:
+                    if invalid_routes is not None:
+                        invalid_routes.append(rid)
                     continue
                 raise
             if item is not None and (not available_only or item.runtime_status == "available"):
