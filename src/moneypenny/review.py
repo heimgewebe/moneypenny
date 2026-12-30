@@ -145,12 +145,13 @@ def _free(catalog, key, *, review_harness=None):
     if not isinstance(pool, dict) or key not in catalog["quota_pools"]:
         return False
     used, limit = pool["active_sessions"], pool["max_concurrency"]
-    # An expired observation is not exhaustion. Only the local Claude
-    # reviewer has a live account and no-overage gate before submission.
-    expired = (review_harness == "claude" and key == "claude-pro"
-               and pool["status"] == "unknown" and pool.get("reason") == "quota_window_expired"
-               and pool.get("cooldown_until") is None)
-    return (_zero_policy(catalog["quota_pools"][key]) and (pool["status"] == "available" or expired)
+    # Only ordinary local Claude runs produce fresh provider events. Keep
+    # the native account, no-overage and pre-launch admission checks mandatory.
+    unmeasured = (review_harness == "claude" and key == "claude-pro"
+                  and pool["status"] == "unknown"
+                  and pool.get("reason") in ("quota_window_expired", "no_current_provider_event"))
+    return (_zero_policy(catalog["quota_pools"][key]) and pool.get("cooldown_until") is None
+            and (pool["status"] == "available" or unmeasured)
             and type(used) is int and type(limit) is int and 0 <= used < limit)
 
 

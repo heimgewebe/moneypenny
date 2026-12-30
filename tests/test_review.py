@@ -173,7 +173,7 @@ class ReviewTest(unittest.TestCase):
                 review.first_review(self.target, author="openai")
             send.assert_not_called()
 
-    def test_expired_review_measurement_only(self):
+    def test_local_claude_review_with_expired_or_missing_measurement(self):
         from moneypenny.review import _free
         key = "claude-pro"
         pool = dict(status="unknown", reason="quota_window_expired", active_sessions=0, max_concurrency=1)
@@ -181,6 +181,11 @@ class ReviewTest(unittest.TestCase):
                      payg_fallback_allowed=False, automatic_overage=False)
         doc = dict(quota_pool_runtime={key: pool}, quota_pools={key: price})
         self.assertTrue(_free(doc, key, review_harness="claude"))
+        pool["reason"] = "no_current_provider_event"
+        self.assertTrue(_free(doc, key, review_harness="claude"))
+        for reason in ("provider_event_not_positive", "relay_not_independently_verified", None):
+            with patch.dict(pool, reason=reason):
+                self.assertFalse(_free(doc, key, review_harness="claude"))
         self.assertFalse(_free(doc, key))
         self.assertFalse(_free(doc, key, review_harness="codex"))
         for change in (dict(status="exhausted"), dict(reason="wrong_account"), dict(active_sessions=1),
