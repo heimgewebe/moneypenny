@@ -113,9 +113,19 @@ class Native:
         # Refuse the claim before allocating a workspace on older deployments.
         import inspect
         dispatch = getattr(self.v2.Dispatcher, "dispatch_run", None)
-        if (not callable(dispatch) or "recover_unstarted" not in inspect.signature(dispatch).parameters
-                or not callable(getattr(self.adapter_module.GrabowskiTaskAdapter, "registration_window", None))):
-            raise ValueError("Bureau guarded dispatch unavailable")
+        window = getattr(self.adapter_module.GrabowskiTaskAdapter, "registration_window", None)
+        try:
+            # Bind the actual call shape without constructing a dispatcher or
+            # acquiring a registration window. **kwargs alone proves no guard.
+            signature = inspect.signature(dispatch)
+            options = dict(worker_id=WORKER, expected_envelope_sha256=None, approval=None,
+                           validate_prepared=None, verify_receipt=None, recover_unstarted=True)
+            if not options.keys() <= signature.parameters.keys():
+                raise TypeError("incomplete dispatch interface")
+            signature.bind(None, None, **options)
+            inspect.signature(window).bind(None, None)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Bureau guarded dispatch unavailable") from exc
         self.reg = self.v2.Registry.load(self.registry)
         task = self.v2._task_from_authoritative_spec(spec, "", decoded_json=True)
         keys = sorted(self.v2.grabowski_resource_keys_for_task(self.reg.resources, task))

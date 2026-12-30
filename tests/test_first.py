@@ -65,6 +65,33 @@ class FirstPickup(TestCase):
             self.assertEqual(service.uptake(work)["action"], "BOUND")
             self.n.pickup.assert_called_once()
 
+    def test_partial_dispatch_interface_never_consumes_claim(self):
+        def missing_validation(self, rid, *, worker_id, expected_envelope_sha256,
+                               approval, verify_receipt, recover_unstarted, **kwargs):
+            raise AssertionError("dispatch during admission")
+
+        def missing_receipt(self, rid, *, worker_id, expected_envelope_sha256,
+                            approval, validate_prepared, recover_unstarted):
+            raise AssertionError("dispatch during admission")
+
+        def complete(self, rid, *, worker_id, expected_envelope_sha256, approval,
+                     validate_prepared, verify_receipt, recover_unstarted):
+            raise AssertionError("dispatch during admission")
+
+        native = Native.__new__(Native)
+        native._effect, native.v2, native.adapter_module = Mock(), Mock(), Mock()
+        self.n.contract.side_effect = native.contract
+        for dispatch, window in ((missing_validation, lambda self, handoff: None),
+                                 (missing_receipt, lambda self, handoff: None),
+                                 (complete, lambda self: None)):
+            native.v2.Dispatcher.dispatch_run = dispatch
+            native.adapter_module.GrabowskiTaskAdapter.registration_window = window
+            with self.subTest(dispatch=dispatch), self.assertRaisesRegex(ValueError, "guarded dispatch"):
+                first(self.n, approval)
+        self.n.pickup.assert_not_called()
+        self.n.dispatch_run.assert_not_called()
+        native.v2.Registry.load.assert_not_called()
+
     def test_exact_claim_and_receipt(self):
         self.assertEqual(first(self.n, approval)["executor"], "native-id")
         request = self.n.pickup.call_args.args[0]
