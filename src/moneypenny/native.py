@@ -237,6 +237,9 @@ class Native:
         retry_error = None
         if run["external_state"] == "dispatching" and not run["external_id"]:
             try:
+                # A prepared intent might still require its first launch.
+                # Preserve receipt lookup even when new execution is forbidden.
+                self.preflight(handoff, False)
                 self.verify()
                 self.workspace(run)
             except Exception as exc:
@@ -244,7 +247,7 @@ class Native:
 
         def validate():
             if retry_error is not None:
-                raise ValueError("prepared workspace changed") from retry_error
+                raise ValueError("prepared execution no longer admitted") from retry_error
             # This connection sees the committed pre-state. Bureau owns
             # validation of the new row on its own writing connection.
             self.client.pins.check_manifest()

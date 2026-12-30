@@ -193,6 +193,7 @@ class FirstPickup(TestCase):
         native._store, native.p, native.adapter, native.adapter_module = Mock(), Mock(), Mock(), Mock()
         native.registry, native.db, native.reader = Mock(), Mock(), Mock()
         native.verify, native._effect, native.workspace, native.check_receipt = Mock(), Mock(), Mock(), Mock()
+        native.preflight = Mock()
         native.reader.run.return_value = self.run
         self.run.update(external_state="dispatching", external_system=SYSTEM)
         self.handoff.update(cpu_weight=100, io_weight=100, memory_max_bytes=None)
@@ -200,6 +201,7 @@ class FirstPickup(TestCase):
         send = native.v2.Dispatcher.return_value.dispatch_run
         send.return_value = {"dispatch": {"external_id": "native-id"}}
         native.dispatch_run(self.run, self.handoff, approval)
+        native.preflight.assert_called_once_with(self.handoff, False)
         native.workspace.assert_called_once_with(self.run)
         native.workspace.side_effect = AssertionError("Git inside validation")
         native.verify.side_effect = AssertionError("registry probe inside validation")
@@ -225,6 +227,23 @@ class FirstPickup(TestCase):
         native.adapter.recover.return_value = "native-id"
         kwargs["verify_receipt"]("native-id", self.handoff)
         native.check_receipt.assert_called_once_with("native-id", self.handoff)
+
+        native.preflight.side_effect = PermissionError("durable_job revoked")
+        native.check_receipt.reset_mock()
+
+        def recovered(*args, **kw):
+            kw["verify_receipt"]("native-id", self.handoff)
+            return {"dispatch": {"external_id": "native-id"}}
+
+        send.side_effect = recovered
+        self.assertEqual(native.dispatch_run(self.run, self.handoff, approval), "native-id")
+        native.check_receipt.assert_called_once_with("native-id", self.handoff)
+        send.side_effect = lambda *a, **kw: kw["validate_prepared"]()
+        with self.assertRaisesRegex(ValueError, "no longer admitted") as denied:
+            native.dispatch_run(self.run, self.handoff, approval)
+        self.assertIsInstance(denied.exception.__cause__, PermissionError)
+        native.adapter.dispatch.assert_not_called()
+        native.preflight.side_effect = None
 
         # A concurrent preparation can roll back. Never turn a local
         # validation failure into an uncertain send or another claim.
