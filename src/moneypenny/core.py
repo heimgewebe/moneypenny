@@ -296,13 +296,20 @@ def _unchanged(before: Snapshot, after: Snapshot) -> bool:
 
 def classify(snapshot: Snapshot) -> Decision | None:
     """Structure-known cases need no inference. None means judgment is useful."""
+    if any(type(flag) is not bool for flag in (
+        snapshot.terminal, snapshot.active_writer, snapshot.uncertain_delivery,
+        snapshot.open_review, snapshot.merged, snapshot.pr_open,
+        snapshot.acceptance_complete, snapshot.approval_required,
+        snapshot.dependencies_met, snapshot.source_complete,
+    )):
+        return Decision(Action.WAIT, "invalid authority flags")
     if snapshot.revision and (snapshot.uncertain_delivery or snapshot.active_writer):
         return Decision(Action.RECONCILE, "recover/read existing work before any dispatch")
     if snapshot.source_complete is not True or not snapshot.revision:
         return Decision(Action.WAIT, "canonical source or revision incomplete")
     if snapshot.terminal:
         return Decision(Action.WAIT, "canonical task is terminal")
-    if not snapshot.dependencies_met:
+    if snapshot.dependencies_met is not True:
         return Decision(Action.WAIT, "dependencies unresolved")
     if snapshot.approval_required:
         return Decision(Action.REPORT_BLOCKER, "native approval missing")

@@ -347,6 +347,18 @@ class Tests(unittest.TestCase):
         self.assertIsNotNone(a.active)
         self.assertNotIn("apply", a.calls)
 
+    def test_stable_malformed_authority_flags_never_dispatch(self):
+        for field in ("terminal", "active_writer", "uncertain_delivery", "open_review",
+                      "merged", "pr_open", "acceptance_complete", "approval_required",
+                      "dependencies_met", "source_complete"):
+            for value in (0, 1, None, "unknown"):
+                with self.subTest(field=field, value=value):
+                    a, b = Authority(ready(**{field: value})), Budget()
+                    m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
+                    result = Coordinator(a, "dot", budget=b, model=m, advisory_only=False).handle(self.event)
+                    self.assertIs(result.decision.action, Action.WAIT)
+                    self.assertEqual((m.calls, b.reserved, a.calls, a.effects), (0, 0, [], {}))
+
     def test_malformed_truthy_cost_flag_not_admissible(self):
         a = Authority(ready(routes=(Route("agent-a", "account-a", True, "unknown", True),)))
         r = Coordinator(a, "penny").handle(self.event)
