@@ -1,5 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 import subprocess
 from threading import Event
 import unittest
@@ -24,6 +26,8 @@ class NativeReads(Portfolio):
                        isDraft=False, headRefOid=SHA, mergeCommit={"oid": "b" * 40})
         self.pins = Pins("a" * 64, SHA, "b" * 64, Path("/state"))
         self.pull_calls = 0
+        self.client = Mock()
+        self.client.snapshot.return_value = SimpleNamespace(active_run_id=RUN, successor_event_id=None)
 
     def read(self, *args):
         if args[0] == "what-now":
@@ -401,3 +405,125 @@ class TestPortfolio(unittest.TestCase):
         result = p.scan()
         self.assertEqual(result["decision"]["action"], Action.RECONCILE)
         self.assertIn("invalid native response", result["decision"]["reason"])
+
+    def test_existing_successor_is_never_an_effect_permit(self):
+        p = NativeReads()
+        p.pr["headRefOid"] = "c" * 40
+        p.client.snapshot.return_value = SimpleNamespace(active_run_id=RUN, successor_event_id=7)
+        for event in (BureauEvent(7, "pr-head-successor-bound", T, RUN),
+                      BureauEvent(7, "pr-head-successor-bound", T, "wrong"),
+                      BureauEvent(7, "verification-successor-bound", T, RUN)):
+            p.client.events.return_value = SimpleNamespace(status="ok", events=(event,))
+            result = p.scan()
+            self.assertIs(result["decision"]["action"], Action.RECONCILE)
+            self.assertEqual("successor_event_id" in result,
+                             event.event_type == "pr-head-successor-bound" and event.run_id == RUN)
+            self.assertFalse(result["dispatch_authorized"])
+            self.assertNotIn("verification", result)
+        p.pr["url"] = "https://github.com/other/repo/pull/12"
+        p.client.snapshot.reset_mock()
+        self.assertIn("identity", p.scan()["decision"]["reason"])
+        p.client.snapshot.assert_not_called()
+
+    def test_effective_head_and_check_observations(self):
+        p = NativeReads()
+        p.run["pr_head_successor_sha"] = p.pr["headRefOid"] = "c" * 40
+        p.pr["statusCheckRollup"] = [{"state": "SUCCESS"}, {"conclusion": "FAILURE"},
+                                    {"status": "QUEUED"}, {}]
+        result = p.scan()
+        self.assertIs(result["decision"]["action"], Action.VERIFY)
+        self.assertEqual(result["pr"]["head"], "c" * 40)
+        self.assertEqual(result["verification"]["head_checks"],
+                         {"SUCCESS": 1, "FAILURE": 1, "QUEUED": 1, "UNKNOWN": 1})
+        self.assertFalse(result["verification"]["acceptance_written"])
+        self.assertEqual(result["criteria"], {"live": "unknown"})
+        p.pr.update(state="OPEN", mergeCommit=None)
+        self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
+        p.run["pr_head_successor_sha"] = "bad"
+        self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
+
+    def test_successor_changes_between_reads(self):
+        class Race(NativeReads):
+            def pull(self, *args):
+                self.run["pr_head_successor_sha"] = "e" * 40
+                return super().pull(*args)
+        result = Race().scan()
+        self.assertIs(result["decision"]["action"], Action.RECONCILE)
+        self.assertNotIn("verification", result)
+
+    def test_wait_counts_do_not_imply_absent_fleet_capability(self):
+        class Waits(NativeReads):
+            def read(self, *args):
+                if args[0] != "what-now":
+                    return super().read(*args)
+                return dict(schema_version=1, advisory_only=True, projection="brief",
+                            sample_truncated=False, sample_counts={"wait": 3},
+                            items=[dict(task_id=f"T-{i}", action="wait", reason=reason)
+                                   for i, reason in enumerate(("invalid acceptance contract: x",
+                                                              "missing capabilities: git", "later"))])
+        self.assertEqual(Waits().scan()["wait_first_reasons"],
+                         {"invalid_acceptance": 1, "capabilities_unchecked": 1, "other": 1})
+
+    def test_exact_run_read_never_substitutes_another_item(self):
+        p = NativeReads()
+        with self.assertRaises(ValueError):
+            p.scan(verify_run=RUN[:-1] + "a")
+        self.assertEqual(p.pull_calls, 0)
+        report = p.scan(verify_run=RUN)
+        self.assertEqual(report["run_id"], RUN)
+        self.assertIs(report["decision"]["action"], Action.VERIFY)
+        self.assertFalse(report["dispatch_authorized"])
+
+    def test_exact_run_requires_complete_sample_even_if_leader_is_missing(self):
+        class Partial(NativeReads):
+            truncated = False
+
+            def read(self, *args):
+                result = super().read(*args)
+                if args[0] == "what-now":
+                    result["sample_truncated"] = self.truncated
+                    if not self.truncated:
+                        result["sample_counts"]["verify"] += 1
+                return result
+
+        for truncated in (True, False):
+            p = Partial()
+            p.truncated = truncated
+            self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
+            for run in (RUN, "invalid"):
+                with self.assertRaises(ValueError):
+                    p.scan(verify_run=run)
+            self.assertEqual(p.pull_calls, 0)
+
+    def test_effective_head_drift_does_not_reuse_prior_event(self):
+        p = NativeReads()
+        p.run["pr_head_successor_sha"] = "d" * 40
+        result = p.scan(verify_run=RUN)
+        p.client.snapshot.assert_not_called()
+        self.assertIs(result["decision"]["action"], Action.RECONCILE)
+        self.assertNotIn("successor_event_id", result)
+
+    def test_review_rollup_is_only_an_observation(self):
+        p = NativeReads()
+        states = ("STARTUP_FAILURE", "ACTION_REQUIRED", "STALE", "EXPECTED", "WAITING", "REQUESTED")
+        p.pr.update(state="OPEN", mergeCommit=None, statusCheckRollup=[{"state": s} for s in states])
+        result = p.scan(verify_run=RUN)
+        self.assertIs(result["decision"]["action"], Action.REVIEW)
+        self.assertEqual(result["verification"]["head_checks"], dict.fromkeys(states, 1))
+        self.assertTrue(result["verification"]["checks_may_be_partial"])
+        self.assertFalse(result["verification"]["acceptance_written"])
+
+    def test_exact_run_uses_full_cohort_counts_before_narrowing(self):
+        class Many(NativeReads):
+            def read(self, *args):
+                result = super().read(*args)
+                if args[0] == "what-now":
+                    result["items"].insert(0, dict(self.row, task_id="T-SECOND", last_run=RUN[:-1] + "a"))
+                    result["sample_counts"]["verify"] += 1
+                return result
+
+        p = Many()
+        result = p.scan(verify_run=RUN)
+        self.assertEqual(result["run_id"], RUN)
+        self.assertIs(result["decision"]["action"], Action.VERIFY)
+        self.assertEqual(p.pull_calls, 2)

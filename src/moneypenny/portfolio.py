@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from .bureau import BureauReadClient, Pins, SourceMismatch, _digest, _integer, _object, _task_id
+from .bureau import BureauReadClient, Cursor, Pins, SourceMismatch, _digest, _integer, _object, _task_id
 from .core import Action, Decision
 from .coordination_evidence import existing_action
 
@@ -49,9 +49,9 @@ class Portfolio:
         if sha256(self.gh.read_bytes()).hexdigest() != self.gh_sha256:
             raise SourceMismatch("GitHub CLI changed")
         return _json([str(self.gh), "pr", "view", str(number), "--repo", repo,
-                      "--json", "url,number,state,headRefOid,mergeCommit,isDraft"])
+                      "--json", "url,number,state,headRefOid,mergeCommit,isDraft,statusCheckRollup"])
 
-    def scan(self, *, catalog: dict | None = None) -> dict:
+    def scan(self, *, catalog: dict | None = None, verify_run: str | None = None) -> dict:
         if self.pins.follow_manifest is not None:
             self.client.begin_scan()
             self.pins = self.client.pins
@@ -83,6 +83,21 @@ class Portfolio:
             "partial_sample": data["sample_truncated"] or sum(counts.values()) > len(rows),
             "sample_counts": counts,
         }
+        # The brief projection exposes the FIRST reason only. The caller
+        # supplies no capabilities, so missing is not fleet unavailability.
+        waits = {}
+        for action, _, item in ordered:
+            if action != "wait":
+                continue
+            reason = str(item.get("reason", ""))
+            if reason.startswith("invalid acceptance contract:"):
+                category = "invalid_acceptance"
+            elif reason.startswith("missing capabilities:"):
+                category = "capabilities_unchecked"
+            else:
+                category = "other"
+            waits[category] = waits.get(category, 0) + 1
+        report["wait_first_reasons"] = waits
         if catalog is not None:
             try:
                 # Even a complete leader cannot order new work ahead of
@@ -91,6 +106,13 @@ class Portfolio:
             except (ValueError, TypeError, KeyError) as exc:
                 report["capacity"] = {"status": "unavailable", "scope_checks": [],
                                       "reason": diagnostic(exc), "reserved": False}
+        if verify_run is not None:
+            # One live recheck of an existing item. Never take a URL or
+            # standalone task from the caller, even on a manual read.
+            selected = [item for item in ordered
+                        if item[0] == "verify" and item[2].get("last_run") == verify_run]
+            if (not _RUN.fullmatch(verify_run) or report["partial_sample"] or len(selected) != 1):
+                raise ValueError("unavailable verification run")
         leading = next((a for a in _RANK if counts.get(a, 0)), None)
         if (data["sample_truncated"] or (leading is not None and
                 counts[leading] > sum(a == leading for a, _, _ in ordered))):
@@ -98,6 +120,8 @@ class Portfolio:
             report["decision"] = asdict(Decision(Action.RECONCILE, "incomplete leading cohort"))
             self.pins.check_manifest()
             return report
+        if verify_run is not None:
+            ordered = selected
         if not ordered:
             decision = Decision(Action.WAIT, "no candidate in Bureau sample")
         else:
@@ -141,6 +165,21 @@ class Portfolio:
         report.update(first[0], deferred=deferred)
         return first[1]
 
+    def _head_drift(self, task: str, run_id: str, report: dict) -> Decision:
+        # A recorded event is a hint, never a substitute for its validated SHA.
+        snapshot = self.client.snapshot(task)
+        if snapshot.active_run_id != run_id or snapshot.successor_event_id is None:
+            return Decision(Action.RECONCILE, "head drift; check native PR succession")
+        event_id = snapshot.successor_event_id
+        page = self.client.events(Cursor(after=event_id - 1, limit=1))
+        if page.status == "ok" and len(page.events) == 1:
+            event = page.events[0]
+            if (event.event_id == event_id and event.task_id == task and event.run_id == run_id
+                    and event.event_type == "pr-head-successor-bound"):
+                report["successor_event_id"] = event_id
+                return Decision(Action.RECONCILE, "successor recorded; read effective head from Bureau")
+        return Decision(Action.RECONCILE, "effective PR binding unavailable")
+
     def bound_pr(self, row: dict, report: dict) -> Decision:
         run_id = row.get("last_run")
         if not isinstance(run_id, str) or not _RUN.fullmatch(run_id) or row.get("last_state") != "verifying":
@@ -156,14 +195,24 @@ class Portfolio:
             return Decision(Action.RECONCILE, "no authoritative PR binding")
         repo, number, head = match.groups()
         pr = self.pull(repo, int(number))
-        if (pr.get("url") != f"https://github.com/{repo}/pull/{number}"
-                or pr.get("number") != int(number) or pr.get("headRefOid") != head):
-            return Decision(Action.RECONCILE, "PR changed; require native successor binding")
+        if (type(pr.get("number")) is not int or pr["number"] != int(number)
+                or pr.get("url") != f"https://github.com/{repo}/pull/{number}"):
+            return Decision(Action.RECONCILE, "repository or PR identity changed; verify canonical identity")
+        successor = run.get("pr_head_successor_sha")
+        if successor is not None:
+            if (not isinstance(successor, str) or not _SHA.fullmatch(successor)
+                    or pr.get("state") != "MERGED" or successor == head):
+                return Decision(Action.RECONCILE, "invalid native successor binding")
+            head = successor
+        if pr.get("headRefOid") != head:
+            if successor is not None:
+                return Decision(Action.RECONCILE, "head differs from effective native successor")
+            return self._head_drift(row["task_id"], run_id, report)
         # A concurrent closeout or successor invalidates this decision.
         latest = self.read("run", run_id, "--progress")
         if any(run.get(k) != latest.get(k) for k in (
                 "run_id", "task_id", "state", "external_id", "external_system",
-                "task_sha256", "plan_sha256", "attempt", "acceptance_progress")):
+                "task_sha256", "plan_sha256", "attempt", "acceptance_progress", "pr_head_successor_sha")):
             return Decision(Action.RECONCILE, "run changed during observation")
         # Run and GitHub are separate authorities. Close the second-read
         # window as far as a read-only observation allows. No effect permit.
@@ -184,7 +233,32 @@ class Portfolio:
         if merge_id is not None and (not isinstance(merge_id, str) or not _SHA.fullmatch(merge_id)):
             raise ValueError("invalid merge commit")
         report["pr"]["merge"] = merge_id
-        return existing_action(pr.get("state"), merge_id)
+        decision = existing_action(pr.get("state"), merge_id)
+        if decision.action in (Action.VERIFY, Action.REVIEW):
+            # Only observations on the verified PR. Rollups may be partial,
+            # include optional checks and never establish acceptance.
+            report["verification"] = {
+                "checks_may_be_partial": True,
+                "head_checks": _check_counts(fresh.get("statusCheckRollup")),
+                "criteria_observed": len(criteria),
+                "acceptance_written": False,
+            }
+        return decision
+
+
+def _check_counts(checks) -> dict[str, int] | None:
+    if not isinstance(checks, list) or not checks:
+        return None
+    counts = {}
+    for entry in checks:
+        check = _object(entry)
+        status = check.get("conclusion") or check.get("state") or check.get("status")
+        if status not in ("SUCCESS", "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT",
+                          "STARTUP_FAILURE", "ACTION_REQUIRED", "STALE", "EXPECTED", "WAITING", "REQUESTED",
+                          "IN_PROGRESS", "QUEUED", "PENDING", "SKIPPED", "NEUTRAL"):
+            status = "UNKNOWN"
+        counts[status] = counts.get(status, 0) + 1
+    return counts
 
 
 def capacity_window(ordered: list[tuple], catalog: dict) -> dict:
