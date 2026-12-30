@@ -51,6 +51,11 @@ class Portfolio:
         return _json([str(self.gh), "pr", "view", str(number), "--repo", repo,
                       "--json", "url,number,state,headRefOid,mergeCommit,isDraft,statusCheckRollup"])
 
+    def commit(self, repo: str, oid: str) -> dict:
+        if sha256(self.gh.read_bytes()).hexdigest() != self.gh_sha256:
+            raise SourceMismatch("GitHub CLI changed")
+        return _json([str(self.gh), "api", f"repos/{repo}/git/commits/{oid}"])
+
     def scan(self, *, catalog: dict | None = None, verify_run: str | None = None) -> dict:
         if self.pins.follow_manifest is not None:
             self.client.begin_scan()
@@ -171,7 +176,7 @@ class Portfolio:
         if snapshot.active_run_id != run_id or snapshot.successor_event_id is None:
             return Decision(Action.RECONCILE, "head drift; check native PR succession")
         event_id = snapshot.successor_event_id
-        page = self.client.events(Cursor(after=event_id - 1, limit=1))
+        page = self.client.events(Cursor(after=event_id - 1, through=event_id, limit=1))
         if page.status == "ok" and len(page.events) == 1:
             event = page.events[0]
             if (event.event_id == event_id and event.task_id == task and event.run_id == run_id
@@ -193,26 +198,28 @@ class Portfolio:
         match = _PR.fullmatch(ref) if isinstance(ref, str) else None
         if run.get("external_system") != "github-pr" or not match:
             return Decision(Action.RECONCILE, "no authoritative PR binding")
-        repo, number, head = match.groups()
+        repo, number, bound = match.groups()
+        report["bound_head"] = bound
         pr = self.pull(repo, int(number))
         if (type(pr.get("number")) is not int or pr["number"] != int(number)
                 or pr.get("url") != f"https://github.com/{repo}/pull/{number}"):
             return Decision(Action.RECONCILE, "repository or PR identity changed; verify canonical identity")
         successor = run.get("pr_head_successor_sha")
-        if successor is not None:
-            if (not isinstance(successor, str) or not _SHA.fullmatch(successor)
-                    or pr.get("state") != "MERGED" or successor == head):
-                return Decision(Action.RECONCILE, "invalid native successor binding")
-            head = successor
+        if "pr_head_successor_sha" in run and (
+                not isinstance(successor, str) or not _SHA.fullmatch(successor)):
+            return Decision(Action.RECONCILE, "invalid native successor binding")
+        head = successor if successor is not None else bound
+        report["effective_head"] = head
         if pr.get("headRefOid") != head:
-            if successor is not None:
+            if head != bound:
                 return Decision(Action.RECONCILE, "head differs from effective native successor")
             return self._head_drift(row["task_id"], run_id, report)
         # A concurrent closeout or successor invalidates this decision.
         latest = self.read("run", run_id, "--progress")
         if any(run.get(k) != latest.get(k) for k in (
                 "run_id", "task_id", "state", "external_id", "external_system",
-                "task_sha256", "plan_sha256", "attempt", "acceptance_progress", "pr_head_successor_sha")):
+                "task_sha256", "plan_sha256", "attempt", "acceptance_progress", "pr_head_successor_sha")) or (
+                ("pr_head_successor_sha" in run) != ("pr_head_successor_sha" in latest)):
             return Decision(Action.RECONCILE, "run changed during observation")
         # Run and GitHub are separate authorities. Close the second-read
         # window as far as a read-only observation allows. No effect permit.
@@ -233,6 +240,22 @@ class Portfolio:
         if merge_id is not None and (not isinstance(merge_id, str) or not _SHA.fullmatch(merge_id)):
             raise ValueError("invalid merge commit")
         report["pr"]["merge"] = merge_id
+        if pr.get("state") == "MERGED":
+            if merge_id is None:
+                return Decision(Action.RECONCILE, "missing merge commit")
+            relation = "identical"
+            if merge_id != head:
+                # The PR's current head may have moved after merge. A squash
+                # or rebase alone is not proof of the required parent edge.
+                obj = self.commit(repo, merge_id)
+                parents = obj.get("parents")
+                if (obj.get("sha") != merge_id or not isinstance(parents, list)
+                        or not all(isinstance(p, dict) and isinstance(p.get("sha"), str)
+                                   and _SHA.fullmatch(p["sha"]) for p in parents)
+                        or not any(p["sha"] == head for p in parents)):
+                    return Decision(Action.RECONCILE, "effective head neither merge commit nor direct parent")
+                relation = "direct_parent"
+            report["pr"]["merge_relation"] = relation
         decision = existing_action(pr.get("state"), merge_id)
         if decision.action in (Action.VERIFY, Action.REVIEW):
             # Only observations on the verified PR. Rollups may be partial,
@@ -269,12 +292,12 @@ def capacity_window(ordered: list[tuple], catalog: dict) -> dict:
     """
     from .coordination_evidence import parse_native_catalog
 
-    routes = parse_native_catalog(catalog, available_only=True)
+    excluded: list[str] = []
+    routes = parse_native_catalog(catalog, available_only=True, invalid_routes=excluded)
     pools = _object(catalog.get("quota_pools"))
     runtime = _object(catalog.get("quota_pool_runtime"))
     free: dict[str, int] = {}
     groups = set()
-    invalid = False
     for route in routes:
         if not (route.writer_candidate and route.catalog_current and route.runtime_status == "available"
                 and route.zero_marginal_policy and route.authority_role == "scoped_writer"):
@@ -283,17 +306,18 @@ def capacity_window(ordered: list[tuple], catalog: dict) -> dict:
             available = _route_capacity(route.quota_pools, pools, runtime)
         except ValueError:
             # Never keep partial headroom from an invalid chain.
-            invalid = True
+            excluded.append(route.route_id)
             continue
         free.update(available)
         groups.add(tuple(sorted(available)))
-    if invalid and not groups:
+    if excluded and not groups:
         raise ValueError("no coherent writer capacity")
 
     pending = [task for action, task, _ in ordered
                if action in ("check_handoff", "check_existing", "check_new")]
     slots = _scope_slots(groups, free, len(pending))
-    return {"catalog_sha256": _digest(catalog["validation"].get("catalog_sha256")),
+    return {"status": "partial" if excluded else "ok", "excluded_routes": len(excluded),
+            "catalog_sha256": _digest(catalog["validation"].get("catalog_sha256")),
             "observed_free": free, "scope_checks": pending[:slots], "reserved": False}
 
 
