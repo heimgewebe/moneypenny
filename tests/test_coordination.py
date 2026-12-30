@@ -25,7 +25,7 @@ def settled():
                 review_role_verified=True, review_route_verified=True, diff_identity_deferred=False,
                 review_role_receipt_sha256="b" * 64, classification="pass", verdict="PASS_THIS_REVISION",
                 independence_verified=True, review_provider_family="anthropic", material_findings=0)
-    return dict(status="settled", attempt_count=1, attempts=[item], errors=[])
+    return dict(status="settled", skipped_prelaunch_stub_count=0, attempt_count=1, attempts=[item], errors=[])
 
 
 class Coordination(unittest.TestCase):
@@ -104,7 +104,8 @@ class Coordination(unittest.TestCase):
         native = Mock()
         native._competition_id.return_value = "same-plan"
         native.grabowski_agent_competition_status.return_value = dict(
-            manifest_present=True, candidate_ready=True, candidate={"patch_available": True})
+            manifest_present=True, candidate_ready=True, task={"state": "completed"},
+            candidate={"patch_available": True})
         with patch.dict(sys.modules, grabowski_agent_competition=native):
             result = c._plan(target(), Path.cwd(), Mock())
         self.assertEqual(result["action"], "reconcile")
@@ -117,7 +118,8 @@ class Coordination(unittest.TestCase):
                 patch.object(c, "_planner", return_value="codex"), patch.object(c.subprocess, "run") as git:
             rename = change(b"docs/a.md", b"D", b"000000") + change(b"tests/x.py", b"A")
             for names, count in [(change(b"docs/a.md"), 1), (b"", 1), (change(b"tests/x.py"), 2),
-                                 (rename, 1), (rename, 2), (change(b"tests/x.py", mode=b"120000"), 1)]:
+                                 (rename, 1), (rename, 2),
+                                 (b"".join(change(f"tests/f{i}.py".encode()) for i in range(20)), 20), (change(b"tests/x.py", mode=b"120000"), 1)]:
                 git.return_value.stdout = names
                 result = c._plan(target(), Path.cwd(), Mock(return_value=count))
                 self.assertEqual(result["action"], "operator_scope_required")
@@ -211,4 +213,23 @@ class Coordination(unittest.TestCase):
             with patch.dict(item, {key: value}):
                 self.assertEqual(c._review_state(state), "reconcile")
         state["attempts"][0]["classification"] = "material_reject"
+        self.assertEqual(c._review_state(state), "reconcile")
+
+    def test_only_verified_rejection_is_actionable(self):
+        state = settled()
+        item = state["attempts"][0]
+        errors = [f"decision_review_material_reject:claude:{item['unit']}",
+                  "decision_review_named_provider_slot_without_independent_pass:claude"]
+        state.update(status="blocked", errors=errors)
+        item.update(classification="material_reject", verdict="REJECT_THIS_REVISION", material_findings=2)
         self.assertEqual(c._review_state(state), "rework")
+        for extra in (dict(errors=[]), dict(errors=errors + ["unreadable"]), dict(status="settled"),
+                      dict(skipped_prelaunch_stub_count=1), dict(attempts=[item, item], attempt_count=2)):
+            self.assertEqual(c._review_state(dict(state, **extra)), "reconcile")
+        for key in item:
+            with patch.dict(item, {key: ["invalid"]}):
+                self.assertEqual(c._review_state(state), "reconcile")
+        for key, value in (("material_findings", True), ("material_findings", 0), ("terminal", False),
+                           ("independence_verified", False), ("verdict", "PASS_THIS_REVISION")):
+            with patch.dict(item, {key: value}):
+                self.assertEqual(c._review_state(state), "reconcile")

@@ -165,6 +165,8 @@ def _plan(revision, path, validate):
             return {"action": "operator_scope_required", "reason": "use guarded first_review separately"}
         paths = [p.decode("ascii") for p in paths]
         if "src/moneypenny/review.py" not in paths:
+            if len(paths) == 20:
+                return {"action": "operator_scope_required", "reason": "review context exceeds file limit"}
             paths.append("src/moneypenny/review.py")
         validate()
         try:
@@ -179,7 +181,10 @@ def _plan(revision, path, validate):
     deadline = time.monotonic() + 610
     while True:
         status = native.grabowski_agent_competition_status(identifier)
-        if status.get("manifest_present") is not True:
+        if (not isinstance(status, dict) or status.get("manifest_present") is not True
+                or type(status.get("candidate_ready")) is not bool
+                or not isinstance(status.get("task"), dict)
+                or not isinstance(status["task"].get("state"), str)):
             return {"action": "reconcile", "planner": identifier}
         if (status["candidate_ready"] or status["task"]["state"] not in ("queued", "running", "launching", "starting")
                 or time.monotonic() >= deadline):
@@ -197,26 +202,34 @@ def _review_state(scan):
             or scan["attempt_count"] != len(scan["attempts"])
             or not all(isinstance(item, dict) for item in scan["attempts"])):
         return "reconcile"
-    if (scan.get("status") == "not_applicable" and not scan["errors"]
-            and scan["attempt_count"] == 0
-            and type(scan.get("skipped_prelaunch_stub_count")) is int
-            and scan["skipped_prelaunch_stub_count"] == 0):
-        return "new"
-    for item in scan["attempts"]:
-        if item.get("classification") == "material_reject":
-            return "rework"
-    if (scan.get("status") == "settled" and not scan["errors"] and scan["attempt_count"] == 1
-            and len(scan["attempts"]) == 1):
-        item = scan["attempts"][0]
-        if (item.get("classification") == "pass" and item.get("verdict") == "PASS_THIS_REVISION"
-                and item.get("terminal") is True and item.get("terminal_status") == "succeeded"
-                and item.get("review_provider_family") == "anthropic" and item.get("slot") == "claude"
-                and item.get("review_role_verified") is True and item.get("review_route_verified") is True
-                and item.get("independence_verified") is True and item.get("diff_identity_deferred") is False
-                and type(item.get("material_findings")) is int and item["material_findings"] == 0
-                and re.fullmatch("grabowski-job-[a-f0-9]{12}", item.get("unit") or "")
-                and re.fullmatch("[a-f0-9]{64}", item.get("review_role_receipt_sha256") or "")):
-            return "operator_acceptance_required"
+    if (type(scan.get("skipped_prelaunch_stub_count")) is not int
+            or scan["skipped_prelaunch_stub_count"] != 0):
+        return "reconcile"
+    if scan["attempt_count"] == 0:
+        return "new" if scan.get("status") == "not_applicable" and not scan["errors"] else "reconcile"
+    if scan["attempt_count"] != 1:
+        return "reconcile"
+    item = scan["attempts"][0]
+    unit = item.get("unit")
+    receipt = item.get("review_role_receipt_sha256")
+    if not (item.get("terminal") is True and item.get("terminal_status") == "succeeded"
+            and item.get("review_provider_family") == "anthropic" and item.get("slot") == "claude"
+            and item.get("review_role_verified") is True and item.get("review_route_verified") is True
+            and item.get("independence_verified") is True and item.get("diff_identity_deferred") is False
+            and type(item.get("material_findings")) is int
+            and isinstance(unit, str) and re.fullmatch("grabowski-job-[a-f0-9]{12}", unit)
+            and isinstance(receipt, str) and re.fullmatch("[a-f0-9]{64}", receipt)):
+        return "reconcile"
+    if (scan.get("status") == "settled" and not scan["errors"]
+            and item.get("classification") == "pass" and item.get("verdict") == "PASS_THIS_REVISION"
+            and item["material_findings"] == 0):
+        return "operator_acceptance_required"
+    # A single verified rejection itself blocks the native named slot.
+    if (scan.get("status") == "blocked" and item.get("classification") == "material_reject"
+            and item.get("verdict") == "REJECT_THIS_REVISION" and item["material_findings"] > 0
+            and scan["errors"] == [f"decision_review_material_reject:claude:{unit}",
+                                  "decision_review_named_provider_slot_without_independent_pass:claude"]):
+        return "rework"
     return "reconcile"
 
 
