@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from moneypenny.review import Revision, _reviewer, _submit
+from moneypenny.review import Revision, _require_operator_release, _reviewer, _submit
 
 try:
     import grabowski_job_origin as origin
@@ -61,6 +61,20 @@ class ReviewTest(unittest.TestCase):
                                     (pull["base"], "sha", t.head), (pull, "draft", True)]:
                 with patch.dict(obj, {key: value}), self.assertRaises(ValueError):
                     t.checkout(status, pull)
+
+    def test_mutable_profile_cannot_issue_or_verify_review(self):
+        release = Path("/nix/store/example-grabowski-operator")
+        with patch.object(Path, "resolve", return_value=release), \
+                patch("moneypenny.review.sys") as system:
+            system.flags.isolated = 1
+            system.executable = "/nix/var/nix/profiles/grabowski-operator/bin/python3"
+            with self.assertRaises(ValueError):
+                _require_operator_release()
+            system.executable = str(release / "bin/python3")
+            _require_operator_release()
+            system.flags.isolated = 0
+            with self.assertRaises(ValueError):
+                _require_operator_release()
 
     def test_no_retry_under_uncertainty(self):
         calls = []

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 from .coordination_evidence import _zero_policy
 
@@ -128,8 +129,18 @@ def _workspace(revision):
     return path, lease["lease_snapshots"]
 
 
+def _require_operator_release():
+    # The native role records the path used to invoke Python. Resolving
+    # bin/python3 itself would lose the operator package and its modules.
+    release = Path("/nix/var/nix/profiles/grabowski-operator").resolve(strict=True)
+    if (release.parent != Path("/nix/store") or not sys.flags.isolated
+            or Path(sys.executable) != release / "bin/python3"):
+        raise ValueError("use the active immutable Grabowski operator Python with -I")
+
+
 def first_review(revision: Revision, *, author: str, qualify=None):
     """Call only from an authorized operator. A result never authorizes merge."""
+    _require_operator_release()
     from grabowski_agent_role import current_binding
     from grabowski_coding_agent_router import grabowski_coding_agent_catalog, claude_review_cost_defect
     from grabowski_coding_agent_router_cli import claude_account_binding
@@ -161,12 +172,14 @@ def first_review(revision: Revision, *, author: str, qualify=None):
     if (claude_review_cost_defect(command, str(path)) or claude_account_binding() != account
             or _workspace(revision) != (path, generation)):
         raise ValueError("account, cost or assignment changed")
+    _require_operator_release()
     result = _submit(grabowski_job_start, argv, path, binding)
     return {**result, "binding": binding, "route": route, "run": revision.run}
 
 
 def observe(revision: Revision, diff_sha256: str):
     """Read native attempts, including after a lost reply. Never restart here."""
+    _require_operator_release()
     from grabowski_decision_reviews import reconcile_for_captain
 
     return reconcile_for_captain(repo=revision.repo, pr=revision.pr, head_sha=revision.head,
