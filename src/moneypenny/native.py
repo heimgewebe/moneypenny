@@ -103,7 +103,14 @@ class Native:
         self.reg = self.v2.Registry.load(self.registry)
         task = self.v2._task_from_authoritative_spec(spec, "", decoded_json=True)
         keys = sorted(self.v2.grabowski_resource_keys_for_task(self.reg.resources, task))
-        workspace = any(k.startswith("repo:") for k in keys)
+        workspace = self.v2._task_uses_worktree_workspace(task)
+        repositories = [k for k in keys if k.startswith("repo:")]
+        if workspace:
+            repo = Path(task.execution["working_repository"]).expanduser().resolve(strict=True)
+            if repositories != ["repo:" + str(repo)]:
+                raise ValueError("workspace resource mismatch")
+        elif repositories:
+            raise ValueError("repository pickup requires an isolated workspace")
         if not keys or any(k.startswith("bureau:") for k in keys):
             raise ValueError("unsupported resource scope")
         self.adapter = self.adapter_module.GrabowskiTaskAdapter(source_root=self.source)
@@ -141,7 +148,27 @@ class Native:
             raise ValueError("foreign assignment")
         return run, self.v2.grabowski_handoff(self.reg, self.reader, rid)
 
+    def workspace(self, run):
+        if run["workspace_path"] is None:
+            return
+        rid = run["run_id"]
+        envelope = self.v2._claim_bound_envelope(self.reader, rid, run["envelope_sha256"])
+        plan = envelope["claim_intent"]["workspace"]
+        live = self.v2.workspace_status(self.reader, rid)
+        path = Path(run["workspace_path"])
+        if (path.resolve(strict=True) != path or live["exists"] is not True
+                or str(path) != plan["workspace_path"] or live["workspace_path"] != str(path)
+                or live["repository_path"] != plan["repository"] or live["dirty"] is not False
+                or live["head"] != plan["baseline_commit"] or run["workspace_branch"] != plan["workspace_branch"]
+                or self.v2._git(path, "branch", "--show-current").stdout.strip() != run["workspace_branch"]
+                or self.v2._git(path, "rev-parse", "--path-format=absolute",
+                                "--git-common-dir").stdout.strip() != self.v2._git(
+                    Path(plan["repository"]), "rev-parse", "--path-format=absolute",
+                    "--git-common-dir").stdout.strip()):
+            raise ValueError("checkout no longer matches the original workspace intent")
+
     def ready(self, run, handoff):
+        self.workspace(run)
         self.preflight(handoff, False)
         status = self.p.grabowski_bureau_pickup_status(run["run_id"])
         coord = status["coordination"]

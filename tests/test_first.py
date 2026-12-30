@@ -47,6 +47,11 @@ class FirstPickup(TestCase):
         self.n.check_receipt.assert_called_once_with("native-id", self.handoff)
         self.n.store.bind.assert_called_once_with(rid, SYSTEM, "native-id", request_id=key)
 
+    def test_worker_is_scoped(self):
+        self.assertNotEqual(WORKER, "grabowski-primary")
+        with self.assertRaises(ValueError):
+            approval.request(obs, ["unavailable"], False)
+
     def test_survey_never_claims(self):
         first(self.n, None)
         self.n.survey.assert_called_once()
@@ -65,6 +70,23 @@ class FirstPickup(TestCase):
             with patch.dict(self.cfg, {key_: value}):
                 self.assertEqual(first(self.n, approval)["action"], "WAIT")
         self.n.pickup.assert_not_called()
+
+    def test_missing_or_unexpected_workspace(self):
+        self.n.contract.return_value = ("b" * 64, ["service:one"], ["grabowski"], True)
+        with self.assertRaises(ValueError):
+            first(self.n, approval)
+        self.n.contract.return_value = ("b" * 64, ["service:one"], ["grabowski"], False)
+        self.run["workspace_path"] = "/work"
+        with self.assertRaises(ValueError):
+            first(self.n, approval)
+        self.n.store.prepare_dispatch.assert_not_called()
+        self.n.adapter.dispatch.assert_not_called()
+
+    def test_workspace_drift_after_prepare(self):
+        self.n.workspace.side_effect = ValueError
+        self.assertEqual(first(self.n, approval)["action"], "RECONCILE")
+        self.n.store.prepare_dispatch.assert_called_once()
+        self.n.adapter.dispatch.assert_not_called()
 
     def test_existing_unprepared_requires_same_identity(self):
         self.n.observe.return_value = replace(obs, active_run_id=rid)
@@ -119,6 +141,7 @@ class FirstPickup(TestCase):
         native = Native.__new__(Native)
         native.p = Mock()
         native.preflight = Mock()
+        native.workspace = Mock()
         snapshots = [{"owner": "original"}]
         binding = dict(lease_snapshots=snapshots, owner_id="bureau-run:" + rid,
                        task_id="TASK", resource_keys=["service:one"], min_expires_at_unix=0)

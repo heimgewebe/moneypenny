@@ -8,7 +8,10 @@ import re
 
 from .core import ClaimExpectation
 
-WORKER = "grabowski-primary"
+# Bureau updates the worker row on commit. Preserve the interactive
+# operator's kind and capabilities by using a stable dispatch role.
+WORKER = "grabowski-moneypenny"
+CAPABILITIES = ("git", "grabowski", "repository", "testing")
 SYSTEM = "grabowski-task"
 
 
@@ -35,9 +38,11 @@ class LocalApproval:
                 or obs.spec_sha256 != self.digest or obs.declared_state != "ready"
                 or obs.status_state not in (None, "ready") or obs.next_claim_attempt != self.attempt):
             raise ValueError("stale claim expectation")
+        if not set(capabilities).issubset(CAPABILITIES):
+            raise ValueError("unavailable worker capabilities")
         expected = ClaimExpectation(self.task, self.revision, self.digest, "ready",
                                     self.attempt, obs.observation_sha256)
-        return dict(worker_id=WORKER, task_id=self.task, capabilities=capabilities,
+        return dict(worker_id=WORKER, task_id=self.task, capabilities=list(CAPABILITIES),
                     expected_claim=expected.expected_claim(), kind=SYSTEM,
                     approval_level="operator", approval_source=self.source(),
                     lease_ttl_seconds=3600, create_workspace=workspace)
@@ -55,7 +60,7 @@ def _local(execution):
             and args[0].startswith("/nix/store/"))
 
 
-def _check(grant, run, handoff, execution, keys, digest):
+def _check(grant, run, handoff, execution, keys, digest, workspace):
     rid = run["run_id"]
     if not (run["task_id"] == grant.task and run["attempt"] == grant.attempt
             and run["worker_id"] == WORKER and run["task_sha256"] == digest
@@ -66,7 +71,9 @@ def _check(grant, run, handoff, execution, keys, digest):
                 "run_id", "task_id", "task_sha256", "plan_sha256", "envelope_sha256"))
             and handoff["mode"] == SYSTEM and handoff["policy"] == "autonomous"
             and handoff["host"] == "heim-pc" and handoff["resource_keys"] == keys
-            and handoff["cwd"] == (run["workspace_path"] or execution.get("cwd"))
+            and workspace == bool(run["workspace_path"])
+            and (workspace or run["workspace_path"] is None)
+            and handoff["cwd"] == (run["workspace_path"] if workspace else execution.get("cwd"))
             and all(handoff[k] == execution[k] for k in ("argv", "runtime_seconds", "resume_policy"))):
         raise ValueError("frozen handoff mismatch")
 
@@ -86,6 +93,7 @@ def _deliver(native, run, handoff):
         native.store.prepare_dispatch(rid, SYSTEM, handoff=handoff)
         try:
             native.verify()
+            native.workspace(run)
             sent = adapter.dispatch(handoff)
         except Exception as exc:
             # Even a timeout before the reply can mean a real invocation.
@@ -138,5 +146,5 @@ def first(native, approval):
             return {"action": "RECONCILE"}
         rid = claim["run_id"]
     run, handoff = native.readback(rid, approval)
-    _check(approval, run, handoff, spec["execution"], keys, digest)
+    _check(approval, run, handoff, spec["execution"], keys, digest, workspace)
     return _deliver(native, run, handoff)
