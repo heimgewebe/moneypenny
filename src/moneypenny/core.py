@@ -378,7 +378,7 @@ class Coordinator:
         fixed = classify(snapshot)
 
         # Advisory mode never claims, reserves budget, invokes inference or writes.
-        if self.advisory_only:
+        if self.advisory_only is not False:
             return Result(fixed or Decision(Action.WAIT, "model judgment required"))
 
         # A previous owner may still hold the lease. Its durable intent

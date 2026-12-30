@@ -200,6 +200,15 @@ class Tests(unittest.TestCase):
         Coordinator(a, "dot", budget=b, model=m).handle(self.event)
         self.assertEqual((a.calls, b.reserved, m.calls), ([], 0, 0))
 
+    def test_effects_require_explicit_boolean_false(self):
+        for flag in (None, 0, 0.0, "", [], {}, "false", True):
+            with self.subTest(flag=flag):
+                a, b = Authority(ready()), Budget()
+                m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
+                result = Coordinator(a, "dot", budget=b, model=m, advisory_only=flag).handle(self.event)
+                self.assertIsNone(result.receipt)
+                self.assertEqual((a.calls, b.reserved, m.calls, a.effects), ([], 0, 0, {}))
+
     def test_unproven_budget_prevents_inference_and_effect(self):
         a, b = Authority(ready()), Budget(valid=False)
         m = Model(Decision(Action.DISPATCH, "eligible", "agent-a"))
