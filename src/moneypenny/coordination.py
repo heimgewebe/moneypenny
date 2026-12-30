@@ -303,8 +303,9 @@ def _review_state(scan):
     item = scan["attempts"][0]
     unit = item.get("unit")
     receipt = item.get("review_role_receipt_sha256")
+    slot = item.get("slot")
     if not (item.get("terminal") is True and item.get("terminal_status") == "succeeded"
-            and item.get("review_provider_family") == "anthropic" and item.get("slot") == "claude"
+            and (slot, item.get("review_provider_family")) in (("claude", "anthropic"), ("grok", "xai"))
             and item.get("review_role_verified") is True and item.get("review_route_verified") is True
             and item.get("independence_verified") is True and item.get("diff_identity_deferred") is False
             and type(item.get("material_findings")) is int
@@ -318,8 +319,8 @@ def _review_state(scan):
     # A single verified rejection itself blocks the native named slot.
     if (scan.get("status") == "blocked" and item.get("classification") == "material_reject"
             and item.get("verdict") == "REJECT_THIS_REVISION" and item["material_findings"] > 0
-            and scan["errors"] == [f"decision_review_material_reject:claude:{unit}",
-                                  "decision_review_named_provider_slot_without_independent_pass:claude"]):
+            and scan["errors"] == [f"decision_review_material_reject:{slot}:{unit}",
+                                  f"decision_review_named_provider_slot_without_independent_pass:{slot}"]):
         return "rework"
     return "reconcile"
 

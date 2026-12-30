@@ -95,7 +95,7 @@ def _reviewer(catalog, author, qualification):
     raise ValueError("no eligible review route")
 
 
-_PROVIDERS = {"claude": "anthropic", "codex": "openai"}
+_PROVIDERS = {"claude": "anthropic", "codex": "openai", "grok": "xai"}
 
 
 def _same_checkout(binding, head, fingerprint):
@@ -132,6 +132,8 @@ def _automatic(catalog, plan, author, resolve, selected=None):
                 or item["execution_eligible_if_separately_authorized"] is not True
                 or item["review_only"] is not True or not pools):
             continue
+        if harness == "grok" and pools != ["grok-com"]:
+            continue
         if not all(_free(catalog, pool, review_harness=harness) for pool in pools):
             continue
         contract = resolve(item["route"])
@@ -157,6 +159,15 @@ def _free(catalog, key, *, review_harness=None):
     unmeasured = (review_harness == "claude" and key == "claude-pro"
                   and pool["status"] == "unknown"
                   and pool.get("reason") in ("quota_window_expired", "no_current_provider_event"))
+    # SuperGrok has no remaining-ratio API. Only the native review role
+    # with a verified subscription may use the opaque subscription pool.
+    if review_harness == "grok" and key == "grok-com":
+        policy = catalog["quota_pools"][key]
+        if (policy.get("plan") != "SuperGrok" or policy.get("overage_action") != "block_and_surface"
+                or policy.get("included_surfaces") != ["grok-build"] or limit != 1):
+            return False
+        unmeasured = (pool["status"] == "unknown" and pool.get("quota_status") == "unknown"
+                      and pool.get("remaining_ratio") is None and not pool.get("reason"))
     return (_zero_policy(catalog["quota_pools"][key]) and pool.get("cooldown_until") is None
             and (pool["status"] == "available" or unmeasured)
             and type(used) is int and type(limit) is int and 0 <= used < limit)
@@ -167,6 +178,8 @@ def _read_only(prefix):
     if len(prefix) < 3 or not re.fullmatch(r"[a-z0-9][a-z0-9.-]+", prefix[2]):
         return False
     model = prefix[2]
+    if prefix[0] == "grok":
+        return bool(re.fullmatch(r"grok-\d+\.\d+", model) and prefix == ["grok", "--model", model, "-p"])
     return prefix in (
         ["claude", "--model", model, "--effort", "high", "--permission-mode", "plan"],
         ["codex", "--model", model, "-c", 'model_reasoning_effort="high"',
@@ -322,6 +335,42 @@ def _reserved_review(pools, run, preflight, submit, *, wait):
     return dict(result, action="reconcile")
 
 
+def _grok_account(catalog, model):
+    from grabowski_coding_agent_router import _load_state, _state_catalog_fresh
+
+    state = _load_state()
+    provider = state["catalog"]["providers"]["grok"]
+    account = provider.get("account_binding_sha256")
+    expiry = provider.get("entitlement_expires_at_unix")
+    if (state["catalog_sha256"] != catalog["validation"]["catalog_sha256"]
+            or not _state_catalog_fresh(state, require_grok_auth_identity=True)
+            or provider.get("logged_in") is not True or provider.get("auth_status") != "valid"
+            or provider.get("entitlement_verified") is not True
+            or provider.get("subscription_tier") != "SuperGrok"
+            or type(expiry) is not int or expiry <= time.time() + _REVIEW_SECONDS
+            or not isinstance(provider.get("models"), list) or model not in provider["models"]
+            or not isinstance(account, str) or not re.fullmatch("[0-9a-f]{64}", account)):
+        raise ReviewUnavailable("Grok subscription or account unavailable")
+    return account
+
+
+def _admitted(admission, route, prefix, pools):
+    if admission.get("admitted") is not True:
+        return False
+    matches = admission["matched_route_ids"]
+    # Grok shares the CLI prefix with a general route. The verified role
+    # picks the precise review-only contract. Never accept arbitrary aliases.
+    exact = matches == [route]
+    if prefix[0] == "grok":
+        model = prefix[2]
+        exact = (route == model + "-review-high" and pools == ("grok-com",)
+                 and (exact or matches == [model + "-high", route])
+                 and all(p.get("allowed") is True and p.get("execution_eligible") is True
+                         for p in admission["quota_pools"]))
+    return (admission["admitted"] is True and exact
+            and tuple(p["pool_id"] for p in admission["quota_pools"]) == pools)
+
+
 def _select(author, qualify, files, selected=None):
     from grabowski_coding_agent_router import (
         grabowski_coding_agent_catalog, grabowski_coding_agent_route, review_route_execution_contract,
@@ -342,6 +391,8 @@ def _select(author, qualify, files, selected=None):
         if (inventory["status"] != "observed" or not account
                 or prefix[2] in inventory["qualification_required"]):
             raise ReviewUnavailable("unknown review account")
+    elif prefix[0] == "grok":
+        account = _grok_account(catalog, prefix[2])
     return route, prefix, account, pools
 
 
@@ -450,14 +501,17 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
         if prefix[0] == "claude":
             if not account or claude_review_cost_defect(command, str(path)) or claude_account_binding() != account:
                 raise ReviewUnavailable("Claude subscription changed or cost protection unverified")
+        elif prefix[0] == "grok":
+            if (not account or provenance["review_route"].get("provider_family") != "xai"
+                    or provenance["review_route"].get("model") != prefix[2]):
+                raise ReviewUnavailable("unverified Grok role")
         else:
             from grabowski_codex_preflight import require_codex_review_preflight
             check = require_codex_review_preflight(command, provenance["review_route"])
             if not check or check["remote_usage_authenticated"] is not True:
                 raise ValueError("Codex usage unavailable")
         admission = coding_agent_pre_dispatch_admission(command, cwd=str(path))
-        if (admission["admitted"] is not True or admission["matched_route_ids"] != [route]
-                or tuple(p["pool_id"] for p in admission["quota_pools"]) != pools):
+        if not _admitted(admission, route, prefix, pools):
             raise ValueError("native review admission denied")
         _bound_workspace(revision, (path, generation, files))
         if not _same_checkout(current_binding(path, revision.base), head, fingerprint):
