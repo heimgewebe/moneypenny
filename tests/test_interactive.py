@@ -486,11 +486,27 @@ class Interaction(unittest.TestCase):
             successor = dict(prior, expires_at_unix=2)
             receipt = dict(receipt_sha256=digest, lease_generation=[successor])
             api.resources.inspect_resource.return_value = successor
-            api._read_bound_json.side_effect = lambda path, label: request if label == "request" else receipt
-            api._validate_existing_assignment_lease_repair_receipt.return_value = receipt, {}, {}
-            i._delivery_binding(self.n, self.scope, self.g, bound)
-            repair.assert_called_once()
-            repair.reset_mock()
+            import tempfile
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            journal = Path(directory.name)
+            api._run_directory.return_value = journal
+            def obligation(data):
+                (journal / ("lease-repair-obligation-"+data["receipt_sha256"]+".json")).write_text(json.dumps(data))
+            obligation(receipt)
+            api._read_bound_json.side_effect = lambda path, label: request if label == "request" else json.loads(path.read_text())
+            api._validate_existing_assignment_lease_repair_receipt.side_effect = lambda name, kind, r, *args: (r, {}, {})
+            for last in (digest, "0"*64):
+                # The latter wake lost the prior heartbeat before a second expiry.
+                projection["activity_id"] = "lease-repair:"+last
+                i._delivery_binding(self.n, self.scope, self.g, bound)
+                repair.assert_called_once()
+                self.n.pickup.assert_not_called()
+                self.agent.grabowski_agent_competition_start.assert_not_called()
+                repair.reset_mock()
+            obligation(dict(receipt, receipt_sha256="9"*64))
+            with self.assertRaisesRegex(ValueError, "changed lease generation"):
+                i._delivery_binding(self.n, self.scope, self.g, bound)
             check.reset_mock()
             api.resources.inspect_resource.return_value = dict(successor, expires_at_unix=3)
             with self.assertRaisesRegex(ValueError, "changed lease generation"):

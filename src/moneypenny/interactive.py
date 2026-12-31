@@ -384,20 +384,18 @@ def _delivery_binding(native, scope, grant, bound):
             raise ValueError("changed lease generation")
         activity = None
         if expired and p._lease_snapshot(current) != prior:
-            # The stored acquisition never changes. Require the exact successor
-            # attested by the last bound repair, not just the same owner.
-            projection = run.get("heartbeat_projection", {})
-            last = projection.get("activity_id", "")
-            if (projection.get("status") != "valid-bound-activity"
-                    or not re.fullmatch("lease-repair:[0-9a-f]{64}", last)):
-                raise ValueError("unproven successor lease")
-            digest = last.split(":")[1]
-            filename = f"lease-repair-obligation-{digest}.json"
-            record = read(directory / filename, label=filename[:-5])
-            receipt, _, _ = p._validate_existing_assignment_lease_repair_receipt(
-                filename, None, record, directory, intent, request, acquisition)
-            if (receipt["receipt_sha256"] != digest or current["expires_at_unix"] > time.time()
-                    or receipt["lease_generation"] != [p._lease_snapshot(current)]):
+            # A committed successor can itself expire before its heartbeat.
+            # Only immutable native obligations can prove this generation.
+            matches = []
+            for entry in directory.glob("lease-repair-obligation-*.json"):
+                record = read(entry, label=entry.stem)
+                receipt, _, _ = p._validate_existing_assignment_lease_repair_receipt(
+                    entry.name, None, record, directory, intent, request, acquisition)
+                if entry.name != f"lease-repair-obligation-{receipt['receipt_sha256']}.json":
+                    raise ValueError("changed obligation identity")
+                if receipt["lease_generation"] == [p._lease_snapshot(current)]:
+                    matches.append(receipt)
+            if len(matches) != 1 or current["expires_at_unix"] > time.time():
                 raise ValueError("changed lease generation")
         p._require_terminal_release_authority(st)
         if p.grabowski_bureau_pickup_status(rid)["coordination_sha256"] != st["coordination_sha256"]:
