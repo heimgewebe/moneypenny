@@ -345,6 +345,21 @@ class Interaction(unittest.TestCase):
                 agent._receipt.side_effect = lambda key, manifest: dict(receipts[key], **changed)
                 with self.assertRaises(ValueError):
                     i._stage(self.n,self.scope,self.g,bound)
+            agent._receipt.side_effect = lambda key, manifest: receipts[key]
+            def terminal(key):
+                if key != "grok":
+                    return records[key]
+                return dict(records[key], lifecycle_state="provider_failed", retry_blocked=True,
+                            task=dict(task_id="native", attempt=1, state="failed", resume_policy="never"),
+                            candidate_ready=False, receipt_present=False, candidate=None)
+            agent.grabowski_agent_competition_status.side_effect = terminal
+            for _ in range(3):
+                wait = i._stage(self.n, self.scope, self.g, bound)
+                self.assertEqual(wait["action"], "WAIT")
+                self.assertEqual(wait["source_receipt"], "a"*64)
+                self.assertIn("no retry", wait["reason"])
+            agent.grabowski_agent_competition_start.assert_not_called()
+            self.n.pickup.assert_not_called()
             agent._receipt.side_effect = lambda key, manifest: dict(receipts[key], receipt_sha256="9"*64)
             with self.assertRaises(ValueError):
                 i._stage(self.n,self.scope,self.g,bound)
@@ -444,6 +459,10 @@ class Interaction(unittest.TestCase):
         api._run_directory.return_value = Path("/journal")
         api._read_bound_json.side_effect = lambda path, label: {
             "request": request, "intent": intent, "acquisition": {}}[label]
+        intent["intent_sha256"] = co["claim_intent_sha256"] = "7"*64
+        api._scope_document.side_effect = lambda path, label: {
+            "intent": intent, "acquisition": dict(claim_intent_sha256="7"*64)}[label]
+        api._lease_snapshot.side_effect = lambda v: v
         api.resources.inspect_resource.return_value = prior
         api.grabowski_bureau_pickup_status.return_value = st
         repair = api._repair_existing_assignment_lease_binding
@@ -460,6 +479,38 @@ class Interaction(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unverified recovery"):
                 i._delivery_binding(self.n, self.scope, self.g, bound)
             repair.reset_mock()
+            fresh[0]["coordination"]["run"]["heartbeat_projection"]["status"] = "valid-bound-activity"
+            digest = "f"*64
+            projection = dict(status="valid-bound-activity", activity_id="lease-repair:"+digest)
+            run["heartbeat_projection"] = projection
+            successor = dict(prior, expires_at_unix=2)
+            receipt = dict(receipt_sha256=digest, lease_generation=[successor])
+            api.resources.inspect_resource.return_value = successor
+            import tempfile
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            journal = Path(directory.name)
+            api._run_directory.return_value = journal
+            def obligation(data):
+                (journal / ("lease-repair-obligation-"+data["receipt_sha256"]+".json")).write_text(json.dumps(data))
+            obligation(receipt)
+            api._read_bound_json.side_effect = lambda path, label: request if label == "request" else json.loads(path.read_text())
+            api._validate_existing_assignment_lease_repair_receipt.side_effect = lambda name, kind, r, *args: (r, {}, {})
+            for last in (digest, "0"*64):
+                # The latter wake lost the prior heartbeat before a second expiry.
+                projection["activity_id"] = "lease-repair:"+last
+                i._delivery_binding(self.n, self.scope, self.g, bound)
+                repair.assert_called_once()
+                self.n.pickup.assert_not_called()
+                self.agent.grabowski_agent_competition_start.assert_not_called()
+                repair.reset_mock()
+            obligation(dict(receipt, receipt_sha256="9"*64))
+            with self.assertRaisesRegex(ValueError, "changed lease generation"):
+                i._delivery_binding(self.n, self.scope, self.g, bound)
+            check.reset_mock()
+            api.resources.inspect_resource.return_value = dict(successor, expires_at_unix=3)
+            with self.assertRaisesRegex(ValueError, "changed lease generation"):
+                i._delivery_binding(self.n, self.scope, self.g, bound)
             api.resources.inspect_resource.return_value = dict(prior, owner_id="foreign")
             with self.assertRaisesRegex(ValueError, "changed lease generation"):
                 i._delivery_binding(self.n, self.scope, self.g, bound)
@@ -468,6 +519,32 @@ class Interaction(unittest.TestCase):
                 i._delivery_binding(self.n, self.scope, self.g, bound)
             repair.assert_not_called()
             check.assert_not_called()
+
+    def test_lost_repair_reply_reads_activity_before_same_id_heartbeat(self):
+        class Missing(Exception):
+            code = "existing-assignment-lease-repair-heartbeat-readback-missing"
+
+        api = self.n.p
+        api.BureauPickupError = Missing
+        generation = [{"expires_at_unix": 50}]
+        receipt = dict(receipt_sha256="c"*64, lease_generation=generation)
+        api._read_existing_assignment_lease_repair_obligation.return_value = receipt, {}, {}
+        api._current_lease_repair_generation.return_value = generation
+        api._lease_repair_activity_id.return_value = "lease-repair:"+"c"*64
+        st = {"run_id": "r", "coordination_sha256": "d"*64}
+        api.grabowski_bureau_pickup_status.return_value = st
+        args = (api, st, Path("/journal"), {}, {}, {}, {})
+        api._validate_lease_repair_activity_status.side_effect = [Missing(), {}, Missing()]
+        api._heartbeat_lease_repair.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            i._resume_activity(*args)
+        self.assertEqual(i._resume_activity(*args), "lease-repair:"+"c"*64)
+        api._current_lease_repair_generation.return_value = []
+        with self.assertRaisesRegex(ValueError, "changed pending repair"):
+            i._resume_activity(*args)
+        api._heartbeat_lease_repair.assert_called_once()
+        api._repair_existing_assignment_lease_binding.assert_not_called()
+        self.n.pickup.assert_not_called()
 
     def test_no_model_slot_before_generation_check(self):
         bound = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),

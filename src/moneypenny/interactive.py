@@ -301,13 +301,46 @@ def _contract(contract, independent):
         raise ValueError("unapproved contrast route")
 
 
+def _resume_activity(p, st, directory, request, intent, acquisition, registry):
+    """Complete only the current native obligation. Never enter claim selection."""
+    obligation = p._read_existing_assignment_lease_repair_obligation(
+        directory, intent, request, acquisition)
+    if obligation is None:
+        raise ValueError("no receipt for current generation")
+    receipt, journal, external = obligation
+    activity = p._lease_repair_activity_id(receipt["receipt_sha256"])
+    binding = p._existing_assignment_repair_revision_binding(registry)
+    effective = p._existing_assignment_repair_effective_request(request, binding)
+    p._bound_bureau_call(binding, lambda: p._current_registry_revision_proof(
+        binding, intent, coordination_root=effective["coordination_root"]))
+    status = p._read_lease_repair_activity_status(intent, effective, binding, activity)
+    try:
+        p._validate_lease_repair_activity_status(
+            status, intent, acquisition, journal, external, activity,
+            action="resume-existing-assignment-after-lease-repair")
+    except p.BureauPickupError as exc:
+        # Only a positive read of absence permits the same idempotent heartbeat.
+        if exc.code != "existing-assignment-lease-repair-heartbeat-readback-missing":
+            raise
+        if (p.grabowski_bureau_pickup_status(st["run_id"])["coordination_sha256"]
+                != st["coordination_sha256"]
+                or p._current_lease_repair_generation(intent, required=True)
+                != receipt["lease_generation"]):
+            raise ValueError("changed pending repair")
+        p._heartbeat_lease_repair(intent, effective, acquisition, binding, journal, external, receipt)
+    return activity
+
+
 def _delivery_binding(native, scope, grant, bound):
-    """Repair only a proven expiry before reserving a new provider slot."""
+    """Reconcile only an existing assignment before reserving a provider slot."""
     st, spec, path, head, pin = bound
     co = st["coordination"]
     lease = co.get("lease", {})
-    if lease.get("status") == "active-binding-drift" and (
-            lease.get("error", {}).get("code") == "lease-expired"):
+    expired = (lease.get("status") == "active-binding-drift"
+               and lease.get("error", {}).get("code") == "lease-expired")
+    rebound = (lease.get("status") == "active-bound"
+               and lease["binding"]["lease_snapshots"] != co["stored_lease_binding"]["lease_snapshots"])
+    if expired or rebound:
         p = native.p
         rid = st["run_id"]
         run = co["run"]
@@ -324,10 +357,13 @@ def _delivery_binding(native, scope, grant, bound):
         directory = p._run_directory(rid)
         read = p._read_bound_json
         request = read(directory / "request.json", label="request")
-        intent = read(directory / "intent.json", label="intent")
-        acquisition = read(directory / "acquisition.json", label="acquisition")
+        intent = p._scope_document(directory, "intent")
+        acquisition = p._scope_document(directory, "acquisition")
+        p._validate_acquisition(acquisition)
         expected = request["expected_claim"]
         if (intent["run_id"] != rid or intent["required_resource_keys"] != [key]
+                or intent["intent_sha256"] != co["claim_intent_sha256"]
+                or acquisition["claim_intent_sha256"] != intent["intent_sha256"]
                 or request["worker_id"] != WORKER or request["task_id"] != grant.task
                 or request["registry_root"] != st["registry_root"]
                 or request["coordination_root"] != st["coordination_root"]
@@ -344,16 +380,35 @@ def _delivery_binding(native, scope, grant, bound):
             raise ValueError("changed recovery contract")
         native.workspace(run)
         current = p.resources.inspect_resource(key, read_only=True, include_expired=True)
-        if not current or any(current.get(k) != v for k, v in prior.items()):
+        if not current or current["owner_id"] != prior["owner_id"]:
             raise ValueError("changed lease generation")
+        activity = None
+        if expired and p._lease_snapshot(current) != prior:
+            # A committed successor can itself expire before its heartbeat.
+            # Only immutable native obligations can prove this generation.
+            matches = []
+            for entry in directory.glob("lease-repair-obligation-*.json"):
+                record = read(entry, label=entry.stem)
+                receipt, _, _ = p._validate_existing_assignment_lease_repair_receipt(
+                    entry.name, None, record, directory, intent, request, acquisition)
+                if entry.name != f"lease-repair-obligation-{receipt['receipt_sha256']}.json":
+                    raise ValueError("changed obligation identity")
+                if receipt["lease_generation"] == [p._lease_snapshot(current)]:
+                    matches.append(receipt)
+            if len(matches) != 1 or current["expires_at_unix"] > time.time():
+                raise ValueError("changed lease generation")
         p._require_terminal_release_authority(st)
         if p.grabowski_bureau_pickup_status(rid)["coordination_sha256"] != st["coordination_sha256"]:
             raise ValueError("changed coordination")
-        p._repair_existing_assignment_lease_binding(co, intent, request, acquisition, directory, registry)
+        if expired:
+            p._repair_existing_assignment_lease_binding(co, intent, request, acquisition, directory, registry)
+        else:
+            activity = _resume_activity(p, st, directory, request, intent, acquisition, registry)
         fresh = _binding(native, scope, grant, rid)
         after = fresh[0]["coordination"]["run"]
         if (fresh[1:] != bound[1:] or after["envelope_sha256"] != run["envelope_sha256"]
-                or after["heartbeat_projection"]["status"] != "valid-bound-activity"):
+                or after["heartbeat_projection"]["status"] != "valid-bound-activity"
+                or (activity and after["heartbeat_projection"]["activity_id"] != activity)):
             raise ValueError("unverified recovery")
         bound = fresh
     # A missing, short or foreign lease must not consume review capacity.
@@ -437,7 +492,11 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
     status = agent.grabowski_agent_competition_status(identifier)
     if not successor and c._refused(status, identifier, request):
         return _stage(native, scope, grant, bound, previous, successor=True)
-    if status.get("candidate_ready") is not True:
+    failed = (independent and status.get("lifecycle_state") == "provider_failed"
+              and status.get("candidate_ready") is False and status.get("receipt_present") is False
+              and status.get("retry_blocked") is True and status["task"]["state"] == "failed"
+              and status["task"]["resume_policy"] == "never")
+    if status.get("candidate_ready") is not True and not failed:
         return dict(result, action="RECONCILE", state=status.get("lifecycle_state"))
     manifest = agent._validated_manifest(identifier)
     packet = agent._validated_packet(identifier)
@@ -447,17 +506,25 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
     expected = dict(competition_id=identifier, request_id=request, task_sha256=digest,
                     expected_head=head, repository=str(path), provider=provider, mode=mode)
     candidate = status["candidate"]
-    receipt = agent._receipt(identifier, manifest)
     if (any(status.get(k) != v or manifest.get(k) != v for k, v in expected.items())
             or packet["packet_sha256"] != manifest["packet_sha256"]
             or packet["primary_summary"] != c._admission_summary(contract)+context
             or packet["allowed_paths"] != list(scope.files)
             or status["authority"] != "advisory_only" or status["automatic_apply"] is not False
-            or status["receipt_present"] is not True or status["task"]["state"] != "completed"
             or type(status["task"]["attempt"]) is not int or status["task"]["attempt"] != 1
             or status["task"]["task_id"] != manifest["task_id"]
             or budget["requested_max_usd"] != 0 or budget["paid_execution_authorized"] is not False
-            or budget["cost_basis"] != "catalog-zero-marginal-route"
+            or budget["cost_basis"] != "catalog-zero-marginal-route"):
+        raise ValueError("unbound advisory task")
+    if failed:
+        # A terminal model invocation without receipt is not a zero-effect
+        # refusal. Keep the proposal and return to the operator without replay.
+        return dict(result, action="WAIT", state="provider_failed",
+                    reason="terminal contrast without receipt; operator review required, no retry",
+                    source_receipt=previous["receipt"], task_id=manifest["task_id"],
+                    packet_sha256=manifest["packet_sha256"])
+    receipt = agent._receipt(identifier, manifest)
+    if (status["receipt_present"] is not True or status["task"]["state"] != "completed"
             # The runner operates in an isolated provider workspace. Only a
             # validated v3 read-only proposal may cross into the contrast step.
             or receipt["schema_version"] != 3 or receipt["provider_cwd_kind"] != "isolated_provider_workspace"
