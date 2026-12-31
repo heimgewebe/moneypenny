@@ -262,7 +262,11 @@ def _admission(path, independent, count):
     if not independent:
         return c._planner_choice()
     import grabowski_coding_agent_router as router
+    import shutil
 
+    # Match the operator's executable check before pickup or reservation.
+    if not shutil.which("grok"):
+        return None
     catalog = router.grabowski_coding_agent_catalog()
     plan = router.select_contrast_routes("architecture", changed_files=count, duration_minutes=10,
                                          allowed_harnesses={"grok"}, allow_paid=False)
@@ -297,6 +301,67 @@ def _contract(contract, independent):
         raise ValueError("unapproved contrast route")
 
 
+def _delivery_binding(native, scope, grant, bound):
+    """Repair only a proven expiry before reserving a new provider slot."""
+    st, spec, path, head, pin = bound
+    co = st["coordination"]
+    lease = co.get("lease", {})
+    if lease.get("status") == "active-binding-drift" and (
+            lease.get("error", {}).get("code") == "lease-expired"):
+        p = native.p
+        rid = st["run_id"]
+        run = co["run"]
+        key = "repo:" + str(scope.root)
+        prior, = co["stored_lease_binding"]["lease_snapshots"]
+        if (pin is None or co["status"] != "coordinated" or run["state"] != "assigned"
+                or not run["reservations"] or st["execution_binding"]["external_binding"]["present"]
+                or prior["resource_key"] != key or prior["owner_id"] != "bureau-run:" + rid
+                or prior["expires_at_unix"] > time.time()
+                or run["workspace_path"] != str(path)):
+            raise ValueError("not a recoverable expiry")
+        # Never construct a new pickup. Verify the original request, registry
+        # and persisted lease generation before entering Grabowski's own CAS.
+        directory = p._run_directory(rid)
+        read = p._read_bound_json
+        request = read(directory / "request.json", label="request")
+        intent = read(directory / "intent.json", label="intent")
+        acquisition = read(directory / "acquisition.json", label="acquisition")
+        expected = request["expected_claim"]
+        if (intent["run_id"] != rid or intent["required_resource_keys"] != [key]
+                or request["worker_id"] != WORKER or request["task_id"] != grant.task
+                or request["registry_root"] != st["registry_root"]
+                or request["coordination_root"] != st["coordination_root"]
+                or request["registry_binding_sha256"] != st["registry_binding_sha256"]
+                or request["approval_source"] != intent["operator_approval"]["source"]
+                or _approval_pin(scope, grant, request["approval_source"], head) != pin
+                or expected["attempt"] != grant.attempt
+                or expected["expected_task_revision"] != grant.revision
+                or expected["expected_task_spec_sha256"] != grant.digest):
+            raise ValueError("changed original delegation")
+        registry = p._read_journal_registry_binding(
+            directory, request["registry_root"], expected_sha256=st["registry_binding_sha256"])
+        if _authority(native, scope, spec) != run["task_sha256"]:
+            raise ValueError("changed recovery contract")
+        native.workspace(run)
+        current = p.resources.inspect_resource(key, read_only=True, include_expired=True)
+        if not current or any(current.get(k) != v for k, v in prior.items()):
+            raise ValueError("changed lease generation")
+        p._require_terminal_release_authority(st)
+        if p.grabowski_bureau_pickup_status(rid)["coordination_sha256"] != st["coordination_sha256"]:
+            raise ValueError("changed coordination")
+        p._repair_existing_assignment_lease_binding(co, intent, request, acquisition, directory, registry)
+        fresh = _binding(native, scope, grant, rid)
+        after = fresh[0]["coordination"]["run"]
+        if (fresh[1:] != bound[1:] or after["envelope_sha256"] != run["envelope_sha256"]
+                or after["heartbeat_projection"]["status"] != "valid-bound-activity"):
+            raise ValueError("unverified recovery")
+        bound = fresh
+    # A missing, short or foreign lease must not consume review capacity.
+    # Recheck again under the live reservation immediately before submission.
+    _generation(native, scope, grant, bound)
+    return bound
+
+
 def _stage(native, scope, grant, bound, previous=None, *, successor=False, initial=None):
     import grabowski_agent_competition as agent
 
@@ -329,6 +394,7 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
             return dict(result, action="WAIT", reason="no eligible subscription")
         if not independent and _route_pin(selected) != pin:
             return dict(result, action="WAIT", reason="original subscription route unavailable")
+        bound = _delivery_binding(native, scope, grant, bound)
         # Never put the account or local binding in provider context.
         contract, _ = selected
         # Reuse the native provider slot across services and concurrent wakes.

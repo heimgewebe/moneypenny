@@ -123,7 +123,7 @@ class Interaction(unittest.TestCase):
                  self.spec, Path("/repo"), "d"*40, self.pin)
         contract = {"route_id":"approved", "quota_pools":["grok-com"]}
         self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
-        with patch.object(i, "_admission", side_effect=[(contract,"old"), (contract,"new")]), \
+        with patch.object(i, "_generation"), patch.object(i, "_admission", side_effect=[(contract,"old"), (contract,"new")]), \
                 patch.object(i.review, "_reserved_review", side_effect=lambda p,r,f,s,wait: (f(),s())):
             with self.assertRaisesRegex(ValueError, "provider admission changed"):
                 i._stage(self.n, self.scope, self.g, bound, dict(receipt="a"*64, proposal="diff"))
@@ -233,7 +233,7 @@ class Interaction(unittest.TestCase):
                 self.spec, Path("/repo"), "d"*40, self.pin)
         contract = self.choice[0]
         self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
-        with patch.object(i, "_admission", return_value=(contract, "new")), patch.object(
+        with patch.object(i, "_generation"), patch.object(i, "_admission", return_value=(contract, "new")), patch.object(
                 i.review, "_reserved_review", side_effect=lambda p,r,f,s,wait: (f(),s())):
             for head, message in (("e"*40, "different pickup baseline"),
                                   ("d"*40, "provider admission changed")):
@@ -421,3 +421,69 @@ class Interaction(unittest.TestCase):
             self.assertTrue(request["approval_source"].startswith(scope.source(self.g)+" "))
             self.assertEqual(request["expected_claim"]["expected_task_spec_sha256"], self.g.digest)
             follow.assert_called_once_with(self.n, scope, self.g, "run", initial=("b"*40, self.choice))
+
+    def test_expiry_repairs_only_existing_generation_and_requires_heartbeat(self):
+        from copy import deepcopy
+        key = "repo:" + str(self.scope.root)
+        prior = dict(owner_id="bureau-run:r", resource_key=key, expires_at_unix=1,
+                     metadata_sha256="b"*64)
+        run = dict(state="assigned", reservations=["held"], workspace_path="/repo",
+                   task_sha256="h", envelope_sha256="e"*64)
+        co = dict(run=run, status="coordinated", stored_lease_binding=dict(lease_snapshots=[prior]),
+                  lease=dict(status="active-binding-drift", error=dict(code="lease-expired")))
+        st = dict(run_id="r", coordination=co, coordination_sha256="c"*64, registry_root="/r",
+                  registry_binding_sha256="a"*64, coordination_root="/s",
+                  execution_binding=dict(external_binding=dict(present=False)))
+        bound = (st, self.spec, Path("/repo"), "d"*40, self.pin)
+        request = i._request(self.scope, self.g, self.obs, "d"*40, self.choice)
+        for k in ("registry_root", "registry_binding_sha256", "coordination_root"):
+            request[k] = st[k]
+        intent = dict(run_id="r", required_resource_keys=[key],
+                      operator_approval=dict(source=request["approval_source"]))
+        api = self.n.p
+        api._run_directory.return_value = Path("/journal")
+        api._read_bound_json.side_effect = lambda path, label: {
+            "request": request, "intent": intent, "acquisition": {}}[label]
+        api.resources.inspect_resource.return_value = prior
+        api.grabowski_bureau_pickup_status.return_value = st
+        repair = api._repair_existing_assignment_lease_binding
+        fresh = deepcopy(bound)
+        fresh[0]["coordination"]["run"]["heartbeat_projection"] = dict(status="valid-bound-activity")
+        fresh[0]["coordination"]["lease"] = dict(status="active-bound")
+        with patch.object(i, "_binding", return_value=fresh), patch.object(i, "_generation") as check:
+            self.assertIs(i._delivery_binding(self.n, self.scope, self.g, bound), fresh)
+            repair.assert_called_once()
+            check.assert_called_once_with(self.n, self.scope, self.g, fresh)
+            self.n.pickup.assert_not_called()
+            check.reset_mock()
+            fresh[0]["coordination"]["run"]["heartbeat_projection"]["status"] = "unknown"
+            with self.assertRaisesRegex(ValueError, "unverified recovery"):
+                i._delivery_binding(self.n, self.scope, self.g, bound)
+            repair.reset_mock()
+            api.resources.inspect_resource.return_value = dict(prior, owner_id="foreign")
+            with self.assertRaisesRegex(ValueError, "changed lease generation"):
+                i._delivery_binding(self.n, self.scope, self.g, bound)
+            request["expected_claim"]["attempt"] += 1
+            with self.assertRaisesRegex(ValueError, "changed original delegation"):
+                i._delivery_binding(self.n, self.scope, self.g, bound)
+            repair.assert_not_called()
+            check.assert_not_called()
+
+    def test_no_model_slot_before_generation_check(self):
+        bound = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
+                 self.spec, Path("/repo"), "d"*40, self.pin)
+        self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        with patch.object(i, "_admission", return_value=self.choice), \
+                patch.object(i, "_generation", side_effect=ValueError("short")), \
+                patch.object(i.review, "_reserved_review") as reserve:
+            with self.assertRaisesRegex(ValueError, "short"):
+                i._stage(self.n, self.scope, self.g, bound)
+            reserve.assert_not_called()
+            self.n.pickup.assert_not_called()
+
+    def test_missing_contrast_executable_denies_admission(self):
+        router = Mock()
+        with patch.dict(sys.modules, grabowski_coding_agent_router=router), \
+                patch("shutil.which", return_value=None):
+            self.assertIsNone(i._admission(self.scope.root, True, 1))
+            router.select_contrast_routes.assert_not_called()
