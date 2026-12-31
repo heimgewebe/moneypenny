@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import subprocess
 import time
 
 from . import coordination as c, review
@@ -176,6 +177,8 @@ def _generation(native, scope, grant, bound):
             or obs.spec_revision != grant.revision or obs.spec_sha256 != grant.digest):
         raise ValueError("task changed after pickup")
     native.workspace(run)
+    if not _origin(native, scope):
+        raise ValueError("repository identity changed")
     return snapshot
 
 
@@ -334,6 +337,31 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False):
     return _stage(native, scope, grant, bound, dict(result, proposal="\n"+json.dumps(patch)))
 
 
+def _origin(native, scope):
+    # The registration API currently supports only heimgewebe. Do not
+    # infer an owner from the workspace basename or a historical branch.
+    git = native.v2._git
+    origin = git(scope.root, "remote", "get-url", "--all", "origin").stdout.strip()
+    if origin not in {prefix + "heimgewebe/" + scope.repo + suffix
+                      for prefix in ("git@github.com:", "https://github.com/")
+                      for suffix in ("", ".git")}:
+        return None
+    return origin
+
+
+def _source(native, scope):
+    origin = _origin(native, scope)
+    if not origin:
+        return None
+    base = native.v2._git(scope.root, "rev-parse", "origin/main").stdout.strip()
+    if not re.fullmatch("[0-9a-f]{40}", base):
+        return None
+    tip = subprocess.run(["git", "-C", str(scope.root), "ls-remote", "--exit-code",
+                          origin, "refs/heads/main"], check=True, text=True,
+                         capture_output=True, timeout=15).stdout.split()
+    return base if tip == [base, "refs/heads/main"] else None
+
+
 def cycle(native, scope):
     try:
         grant, rid = _select(native, scope)
@@ -355,7 +383,9 @@ def cycle(native, scope):
                 return dict(action="WAIT", reason="no included agent available")
             # Verify committed context before consuming a claim. Agent
             # registration repeats this for the actual checkout baseline.
-            base = native.v2._git(scope.root, "rev-parse", "origin/main").stdout.strip()
+            base = _source(native, scope)
+            if not base:
+                return dict(action="WAIT", reason="unsupported origin or stale local main")
             agent._context(scope.root, base, list(scope.files), list(scope.files), [])
             req = _request(scope, grant, native.observe(grant.task))
             native.verify()

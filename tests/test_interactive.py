@@ -87,12 +87,33 @@ class Interaction(unittest.TestCase):
         with self.assertRaises(ValueError):
             i._select(self.n, self.scope)
 
+    def test_out_of_namespace_or_stale_main_never_consumes_claim(self):
+        for origin, current in (("git@github.com:alexdermohr/example.git", "b"*40),
+                                ("git@github.com:heimgewebe/example.git", "c"*40)):
+            self.n.v2._git.side_effect = lambda repo, *argv: Mock(
+                stdout=origin if argv[0] == "remote" else "b"*40)
+            with self.subTest(origin=origin), patch("subprocess.run", return_value=Mock(
+                    stdout=current+"\\trefs/heads/main\\n",returncode=0)):
+                with patch.dict(sys.modules, grabowski_agent_competition=Mock()), \
+                        patch.object(i.c, "_planner_contract", create=True), \
+                        patch.object(i.review, "_grok_account", create=True), \
+                        patch.object(i, "_admission", return_value={"route_id": "route"}), \
+                        patch.object(i, "_binding"), patch.object(i, "_stage", return_value={"action":"RECONCILE"}):
+                    result = i.cycle(self.n, self.scope)
+                    self.assertEqual(result, dict(action="WAIT", reason="unsupported origin or stale local main"))
+                    self.n.pickup.assert_not_called()
+
     def test_lost_pickup_response_reopens_original(self):
         def lost(request):
             self.n.reader.active_runs.return_value = [dict(task_id="A-1", worker_id=i.WORKER,
                                                           attempt=10, run_id="original")]
             raise TimeoutError
         self.n.pickup.side_effect = lost
+        self.n.v2._git.side_effect = lambda repo, *argv: Mock(
+            stdout="git@github.com:heimgewebe/example.git" if argv[0] == "remote" else "b"*40)
+        lookup = patch("subprocess.run", return_value=Mock(stdout="b"*40+" refs/heads/main"))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         with patch.dict(sys.modules, grabowski_agent_competition=Mock()), \
                 patch.object(i.c, "_planner_contract", create=True), \
                 patch.object(i.review, "_grok_account", create=True), \

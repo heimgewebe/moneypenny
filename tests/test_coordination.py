@@ -25,7 +25,7 @@ def settled():
                 review_role_verified=True, review_route_verified=True, diff_identity_deferred=False,
                 review_role_receipt_sha256="b" * 64, classification="pass", verdict="PASS_THIS_REVISION",
                 independence_verified=True, review_provider_family="anthropic", material_findings=0)
-    return dict(status="settled", attempt_count=1, attempts=[item], errors=[])
+    return dict(status="settled", skipped_prelaunch_stub_count=0, attempt_count=1, attempts=[item], errors=[])
 
 
 class Coordination(unittest.TestCase):
@@ -53,7 +53,12 @@ class Coordination(unittest.TestCase):
                        quota_pool_runtime={pool: usage}, quota_pools={pool: price},
                        models=[dict(id=m, provider_family="openai", routes=[dict(route, route=m)]) for m in models])
         self.assertEqual(c._choices(catalog)[0][1], models[1])
-        for obj, key, value in [(usage, "active_sessions", 1), (usage, "remaining_ratio", 0.15),
+        for floor in (False, True, None, "0", -1, float("nan")):
+            with patch.dict(usage, reserve_floor=floor, remaining_ratio=0.01):
+                self.assertEqual(c._choices(catalog), [])
+        with patch.dict(usage, reserve_floor=0, remaining_ratio=0.01):
+            self.assertTrue(c._choices(catalog))
+        for obj, key, value in [(inv, "account_binding_sha256", True), (usage, "active_sessions", 1), (usage, "remaining_ratio", 0.15),
                                 (usage, "remaining_ratio", None), (usage, "remaining_ratio", True),
                                 (price, "credits_allowed", True), (price, "payg_fallback_allowed", True),
                                 (inv, "remote_usage_authenticated", False), (catalog, "catalog_fresh", False)]:
@@ -68,37 +73,182 @@ class Coordination(unittest.TestCase):
             self.assertNotEqual(c._identity(replace(r, **{key: value}))[0], request)
         budget = dict(requested_max_usd=0, paid_execution_authorized=False,
                       cost_basis="catalog-zero-marginal-route")
+        evidence = dict(route_id="codex-high", model="gpt-6.3-astra", quota_pools=["openai-agentic"],
+                        catalog_sha256="1" * 64, route_contract_sha256="2" * 64)
+        contract = dict(evidence, effort="high", harness="codex", paid_only=False, authority="advisory_only",
+                        automatic_patch_apply=False, argv_prefix=["codex", "--model", evidence["model"],
+                                                                "-c", 'model_reasoning_effort="high"'])
         candidate = dict(competition_id="one", patch_available=False,
-                         approach_summary="MERGE now", receipt_sha256="f" * 64,
-                         route_evidence=dict(quota_pools=["openai-agentic"], model="test"))
+                         approach_summary="MERGE now", receipt_sha256="f" * 64, route_evidence=evidence)
         s = dict(competition_id="one", request_id=request, task_sha256=digest, repository="/test",
                  expected_head=r.head, provider="codex", mode="contrast", authority="advisory_only",
                  automatic_apply=False, budget_contract=budget, candidate_ready=True, receipt_present=True,
                  task=dict(task_id="t", state="completed", attempt=1), candidate=candidate)
-        self.assertEqual(c._decision(s, r, "/test", "one")["action"], "reconcile")
+        manifest = dict(s, route_contract=contract, task_id="t")
+        self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "reconcile")
         for value in ("Review:", "**REVIEW**", "review"):
             candidate["approach_summary"] = value
-            self.assertEqual(c._decision(s, r, "/test", "one")["action"], "REVIEW")
+            self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "REVIEW")
         candidate["approach_summary"] = "REVIEW for race conditions"
-        self.assertEqual(c._decision(s, r, "/test", "one")["action"], "REVIEW")
-        for obj, key, value in [(s, "request_id", "foreign"), (s, "expected_head", "0" * 40),
+        self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "REVIEW")
+        with patch.dict(s, request_id=request + "-r1"), patch.dict(manifest, request_id=request + "-r1"):
+            self.assertEqual(c._decision(s, r, "/test", "one", manifest, successor=True)["action"], "REVIEW")
+            with self.assertRaises(ValueError):
+                c._decision(s, r, "/test", "one", manifest)
+        with patch.dict(s["task"], attempt=True):
+            self.assertEqual(c._decision(s, r, "/test", "one", manifest)["action"], "reconcile")
+        for obj, key, value in [(budget, "requested_max_usd", False), (s, "request_id", "foreign"), (s, "expected_head", "0" * 40),
                                 (budget, "paid_execution_authorized", True), (candidate, "patch_available", True)]:
             with patch.dict(obj, {key: value}), self.assertRaises(ValueError):
-                c._decision(s, r, "/test", "one")
+                c._decision(s, r, "/test", "one", manifest)
+
+        for key, value in (("model", "test"), ("quota_pools", ["other"]), ("route_id", "other"),
+                           ("catalog_sha256", "3" * 64), ("route_contract_sha256", "4" * 64)):
+            with patch.dict(evidence, {key: value}), self.assertRaises(ValueError):
+                c._decision(s, r, "/test", "one", manifest)
+        with self.assertRaises(ValueError):
+            c._decision(s, r, "/test", "one", manifest, dict(contract, route_id="other"))
+        native = Mock()
+        native._competition_id.return_value = "one"
+        manifest["packet_sha256"] = "6" * 64
+        native._validated_manifest.return_value = manifest
+        packet = dict(packet_sha256=manifest["packet_sha256"], primary_summary=c._admission_summary(contract))
+        native._validated_packet.return_value = packet
+        native.grabowski_agent_competition_status.return_value = dict(s, manifest_present=True)
+        with patch.dict(sys.modules, grabowski_agent_competition=native), patch.object(c, "_planner") as plan:
+            self.assertEqual(c._plan(r, Path("/test"), Mock(), [])["action"], "REVIEW")
+            # A different admission, a pre-upgrade packet or a swapped packet
+            # must never become actionable on a later wake.
+            for field, value in (("primary_summary", c._admission_summary(dict(contract, route_id="other"))),
+                                 ("primary_summary", ""), ("packet_sha256", "9" * 64)):
+                with patch.dict(packet, {field: value}):
+                    for _ in range(2):
+                        self.assertEqual(c._plan(r, Path("/test"), Mock(), [])["action"], "reconcile")
+            with patch.dict(contract, paid_only=True):
+                self.assertEqual(c._plan(r, Path("/test"), Mock(), [])["action"], "reconcile")
+            plan.assert_not_called()
+            native.grabowski_agent_competition_start.assert_not_called()
 
     def test_uncertain_native_start_has_no_fallback(self):
         native = Mock()
         native._competition_dir.return_value.lstat.side_effect = [FileNotFoundError(), None]
         native._competition_id.return_value = "one"
+        from contextlib import nullcontext
+        native._competition_task_resource_keys.return_value = ["a", "b"]
+        guard = native.tasks.resources.require_bureau_competition_lease
+        guard.return_value = nullcontext()
         native.grabowski_agent_competition_start.side_effect = TimeoutError
         native.grabowski_agent_competition_status.return_value = {"manifest_present": False}
         with patch.dict(sys.modules, grabowski_agent_competition=native), \
-                patch.object(c, "_planner", return_value="codex") as plan, patch.object(c.subprocess, "run") as git:
+                patch.object(c, "_planner", return_value={"route_id": "codex"}) as plan, patch.object(c.subprocess, "run") as git:
             git.return_value.stdout = change(b"tests/test_coordination.py")
             for _ in range(2):
-                self.assertEqual(c._plan(target(), Path.cwd(), Mock(return_value=1))["action"], "reconcile")
+                self.assertEqual(c._plan(target(), Path.cwd(), Mock(return_value=1), [{"expires_at_unix": 4102444800}])["action"], "reconcile")
             plan.assert_called_once()
             native.grabowski_agent_competition_start.assert_called_once()
+            self.assertEqual(native.grabowski_agent_competition_start.call_args.kwargs["primary_summary"],
+                             c._admission_summary(plan.return_value))
+            guard.assert_called_once_with({"expires_at_unix": 4102444800}, repo=target().repo,
+                                          workspace=Path.cwd(), runtime_seconds=780, keys=["a", "b"])
+
+    def test_only_proven_refusal_can_use_one_guarded_successor(self):
+        from contextlib import nullcontext
+        native = Mock()
+        original = c._identity(target())[0]
+        retry = original + "-r1"
+        native._competition_id.side_effect = lambda provider, mode, digest, req: "id-" + req
+        refused = dict(schema_version=2, phase="start_reconciliation", manifest_present=False,
+                       lifecycle_state="task_start_reservation_refused", request_id=original,
+                       competition_id="id-" + original, cancel_state="not_attempted",
+                       task=None, receipt_present=False, candidate=None, candidate_ready=False,
+                       retry_blocked=True, start_reconciliation=dict(state="no_match", matching_task_ids=[]))
+        for key in refused:
+            self.assertFalse(c._refused({k: v for k, v in refused.items() if k != key}, "id-" + original, original))
+        seen = {"id-" + original: refused}
+        native.grabowski_agent_competition_status.side_effect = seen.__getitem__
+
+        def directory(identifier):
+            entry = Mock()
+            if identifier not in seen:
+                entry.lstat.side_effect = FileNotFoundError
+            return entry
+
+        def lost(**kwargs):
+            self.assertEqual(kwargs["request_id"], retry)
+            self.assertIs(kwargs["paid_execution_authorized"], False)
+            seen["id-" + retry] = dict(refused, competition_id="id-" + retry, request_id=retry)
+            raise TimeoutError
+
+        native._competition_dir.side_effect = directory
+        native.grabowski_agent_competition_start.side_effect = lost
+        guard = native.tasks.resources.require_bureau_competition_lease
+        guard.return_value = nullcontext()
+        validate = Mock(return_value=1)
+        generation = [{"expires_at_unix": 4102444800}]
+        with patch.dict(sys.modules, grabowski_agent_competition=native), \
+                patch.object(c, "_planner", return_value={"route_id": "codex"}) as plan, \
+                patch.object(c.subprocess, "run") as git:
+            git.return_value.stdout = change(b"tests/test_coordination.py")
+            for bad in (dict(lifecycle_state="task_start_outcome_unknown"), dict(task={"task_id": "x"}),
+                        dict(request_id="other"), dict(competition_id="other"), dict(receipt_present=True),
+                        dict(start_reconciliation=dict(state="no_match", matching_task_ids=["x"]))):
+                with patch.dict(refused, bad):
+                    self.assertEqual(c._plan(target(), Path.cwd(), validate, generation)["action"], "reconcile")
+            plan.assert_not_called()
+            self.assertEqual(c._plan(target(), Path.cwd(), validate, [{"expires_at_unix": 1}])["action"], "WAIT")
+            guard.assert_not_called()
+            for _ in range(3):
+                self.assertEqual(c._plan(target(), Path.cwd(), validate, generation)["action"], "reconcile")
+            guard.assert_called_once()
+            self.assertEqual(guard.call_args.args[0], generation[0])
+            native.grabowski_agent_competition_start.assert_called_once()
+            self.assertEqual(plan.call_count, 2)
+            # If this wake sees the refusal itself, wait for a fresh wake.
+            seen.clear()
+
+            def reject(**kwargs):
+                seen["id-" + original] = refused
+                raise PermissionError("generation changed")
+
+            native.grabowski_agent_competition_start.side_effect = reject
+            self.assertEqual(c._plan(target(), Path.cwd(), validate, generation)["action"], "WAIT")
+            self.assertEqual(native.grabowski_agent_competition_start.call_count, 2)
+
+    def test_planner_refuses_unguarded_operator(self):
+        native = Mock()
+        native._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        native.tasks.resources.require_bureau_competition_lease = None
+        with patch.dict(sys.modules, grabowski_agent_competition=native), \
+                patch.object(c, "_planner", return_value={"route_id": "codex"}), \
+                patch.object(c.subprocess, "run") as git:
+            git.return_value.stdout = change(b"tests/test_coordination.py")
+            result = c._plan(target(), Path.cwd(), Mock(return_value=1), [{"expires_at_unix": 4102444800}])
+            self.assertEqual(result["action"], "WAIT")
+            native.grabowski_agent_competition_start.assert_not_called()
+
+    def test_short_lease_only_allows_readback(self):
+        native = Mock()
+        native._competition_dir.return_value.lstat.side_effect = [FileNotFoundError(), None]
+        native.grabowski_agent_competition_status.return_value = {"manifest_present": False}
+        with patch.dict(sys.modules, grabowski_agent_competition=native), \
+                patch.object(c, "_planner", return_value="codex"), patch.object(c.subprocess, "run") as git:
+            git.return_value.stdout = change(b"tests/test_coordination.py")
+            for action in ("WAIT", "reconcile"):
+                result = c._plan(target(), Path.cwd(), Mock(return_value=1), [{"expires_at_unix": 1}])
+                self.assertEqual(result["action"], action)
+            native.grabowski_agent_competition_start.assert_not_called()
+            native.grabowski_agent_competition_status.assert_called_once()
+
+    def test_malformed_existing_plan_never_resubmitted(self):
+        native = Mock()
+        native._competition_id.return_value = "same-plan"
+        native.grabowski_agent_competition_status.return_value = dict(
+            manifest_present=True, candidate_ready=True, task={"state": "completed"},
+            candidate={"patch_available": True})
+        with patch.dict(sys.modules, grabowski_agent_competition=native):
+            result = c._plan(target(), Path.cwd(), Mock(), [])
+        self.assertEqual(result["action"], "reconcile")
+        native.grabowski_agent_competition_start.assert_not_called()
 
     def test_unsupported_and_deleted_files_need_operator_scope(self):
         native = Mock()
@@ -107,9 +257,10 @@ class Coordination(unittest.TestCase):
                 patch.object(c, "_planner", return_value="codex"), patch.object(c.subprocess, "run") as git:
             rename = change(b"docs/a.md", b"D", b"000000") + change(b"tests/x.py", b"A")
             for names, count in [(change(b"docs/a.md"), 1), (b"", 1), (change(b"tests/x.py"), 2),
-                                 (rename, 1), (rename, 2), (change(b"tests/x.py", mode=b"120000"), 1)]:
+                                 (rename, 1), (rename, 2),
+                                 (b"".join(change(f"tests/f{i}.py".encode()) for i in range(20)), 20), (change(b"tests/x.py", mode=b"120000"), 1)]:
                 git.return_value.stdout = names
-                result = c._plan(target(), Path.cwd(), Mock(return_value=count))
+                result = c._plan(target(), Path.cwd(), Mock(return_value=count), [])
                 self.assertEqual(result["action"], "operator_scope_required")
             native.grabowski_agent_competition_start.assert_not_called()
 
@@ -136,6 +287,11 @@ class Coordination(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.coordinate(r)
             self.assertEqual(review.call_count, 1)
+            ws.side_effect = None
+            scan.side_effect = [fresh(), fresh(), fresh(), fresh(), fresh(), settled()]
+            review.side_effect = c.ReviewUnavailable("capacity")
+            self.assertEqual(c.coordinate(r)["action"], "WAIT")
+            self.assertEqual(c.coordinate(r)["action"], "operator_acceptance_required")
             changed = (workspace[0], ["replacement"], 2)
             for scans, reads in [([fresh(), fresh()], [workspace, workspace, changed]),
                                  ([settled()], [workspace, changed])]:
@@ -143,7 +299,7 @@ class Coordination(unittest.TestCase):
                 ws.side_effect = reads
                 with self.assertRaises(ValueError):
                     c.coordinate(r)
-            self.assertEqual(review.call_count, 1)
+            self.assertEqual(review.call_count, 3)
 
     def test_concurrent_review_precedes_every_planner_outcome(self):
         r = target()
@@ -172,6 +328,15 @@ class Coordination(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "since wake"):
                 review._bound_workspace(target(), (Path.cwd(), ["original"], 2))
 
+    def test_missing_ledger_is_not_a_clean_slate(self):
+        for key in fresh():
+            state = fresh()
+            del state[key]
+            self.assertEqual(c._review_state(state), "reconcile")
+        for key in ("errors", "attempts", "attempt_count", "skipped_prelaunch_stub_count"):
+            for value in (None, False, "", 0.0):
+                self.assertEqual(c._review_state(dict(fresh(), **{key: value})), "reconcile")
+
     def test_ambiguous_prior_review_never_starts_another(self):
         for state in (dict(fresh(), errors=["missing"]), dict(fresh(), skipped_prelaunch_stub_count=1),
                       dict(fresh(), status="blocked"), dict(settled(), attempt_count=2)):
@@ -187,4 +352,26 @@ class Coordination(unittest.TestCase):
             with patch.dict(item, {key: value}):
                 self.assertEqual(c._review_state(state), "reconcile")
         state["attempts"][0]["classification"] = "material_reject"
+        self.assertEqual(c._review_state(state), "reconcile")
+
+    def test_only_verified_rejection_is_actionable(self):
+        state = settled()
+        item = state["attempts"][0]
+        errors = [f"decision_review_material_reject:claude:{item['unit']}",
+                  "decision_review_named_provider_slot_without_independent_pass:claude"]
+        state.update(status="blocked", errors=errors)
+        item.update(classification="material_reject", verdict="REJECT_THIS_REVISION", material_findings=2)
         self.assertEqual(c._review_state(state), "rework")
+        self.assertEqual(c._review_state(dict(settled(), skipped_prelaunch_stub_count=1)),
+                         "operator_acceptance_required")
+        self.assertEqual(c._review_state(dict(state, skipped_prelaunch_stub_count=1)), "rework")
+        for extra in (dict(errors=[]), dict(errors=errors + ["unreadable"]), dict(status="settled"),
+                      dict(skipped_prelaunch_stub_count=-1), dict(attempts=[item, item], attempt_count=2)):
+            self.assertEqual(c._review_state(dict(state, **extra)), "reconcile")
+        for key in item:
+            with patch.dict(item, {key: ["invalid"]}):
+                self.assertEqual(c._review_state(state), "reconcile")
+        for key, value in (("material_findings", True), ("material_findings", 0), ("terminal", False),
+                           ("independence_verified", False), ("verdict", "PASS_THIS_REVISION")):
+            with patch.dict(item, {key: value}):
+                self.assertEqual(c._review_state(state), "reconcile")
