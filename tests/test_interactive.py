@@ -12,6 +12,11 @@ from moneypenny.bureau import Observation
 
 class Interaction(unittest.TestCase):
     def setUp(self):
+        self.agent = Mock()
+        self.agent.operator._redact.side_effect = lambda value: value
+        provider = patch.dict(sys.modules, grabowski_agent_competition=self.agent)
+        provider.start()
+        self.addCleanup(provider.stop)
         self.raw = dict(repo="example", files=["docs/intro.md"],
                         tasks=[["A-1", 3, "a"*64, 10], ["B-1", 2, "b"*64, 1]])
         self.scope = i.Scope.parse(json.dumps(self.raw))
@@ -52,7 +57,7 @@ class Interaction(unittest.TestCase):
         self.n.pickup.assert_not_called()
 
     def test_no_pickup_with_partial_bureau_upgrade_or_foreign_resource(self):
-        with patch.dict(sys.modules, grabowski_agent_competition=Mock()), \
+        with patch.dict(sys.modules, grabowski_agent_competition=self.agent), \
                 patch.object(i.c, "_planner_contract", create=True), \
                 patch.object(i.review, "_grok_account", create=True), \
                 patch.object(i, "_admission") as admission:
@@ -87,6 +92,41 @@ class Interaction(unittest.TestCase):
         with self.assertRaises(ValueError):
             i._select(self.n, self.scope)
 
+    def test_unexportable_prompt_skipped_before_pickup(self):
+        prefix = i._prompt(dict(self.spec, goal=""), False)
+        limit = 16_000 - len(prefix.encode())
+        self.spec["goal"] = "a" * limit
+        self.assertTrue(i._exportable(self.spec))
+        self.spec["goal"] = "ö" + "a" * (limit - 1)
+        self.assertEqual(len(i._prompt(self.spec, False)), 16_000)
+        self.assertEqual(i.cycle(self.n, self.scope)["action"], "WAIT")
+        self.spec["goal"] = "private"
+        self.agent.operator._redact.side_effect = lambda raw: raw.replace("private", "removed")
+        self.assertEqual(i.cycle(self.n, self.scope)["action"], "WAIT")
+        self.n.pickup.assert_not_called()
+        self.agent.grabowski_agent_competition_start.assert_not_called()
+
+        def observation(task):
+            grant = self.g if task == self.g.task else self.second
+            return Observation(**dict(vars(self.obs), task_id=task, spec_revision=grant.revision,
+                                      spec_sha256=grant.digest, next_claim_attempt=grant.attempt))
+
+        self.n.observe.side_effect = observation
+        self.n.spec.side_effect = lambda grant, historical: (
+            self.spec if grant == self.g else dict(self.spec, goal="safe"))
+        self.assertEqual(i._select(self.n, self.scope), (self.second, None))
+
+    def test_contrast_account_change_before_submit(self):
+        bound = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
+                 self.spec, Path("/repo"), "d"*40)
+        contract = {"route_id":"approved", "quota_pools":["grok-com"]}
+        self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        with patch.object(i, "_admission", side_effect=[(contract,"old"), (contract,"new")]), \
+                patch.object(i.review, "_reserved_review", side_effect=lambda p,r,f,s,wait: (f(),s())):
+            with self.assertRaisesRegex(ValueError, "provider admission changed"):
+                i._stage(self.n, self.scope, self.g, bound, dict(receipt="a"*64, proposal="diff"))
+        self.agent.grabowski_agent_competition_start.assert_not_called()
+
     def test_out_of_namespace_or_stale_main_never_consumes_claim(self):
         for origin, current in (("git@github.com:alexdermohr/example.git", "b"*40),
                                 ("git@github.com:heimgewebe/example.git", "c"*40)):
@@ -94,7 +134,7 @@ class Interaction(unittest.TestCase):
                 stdout=origin if argv[0] == "remote" else "b"*40)
             with self.subTest(origin=origin), patch("subprocess.run", return_value=Mock(
                     stdout=current+"\\trefs/heads/main\\n",returncode=0)):
-                with patch.dict(sys.modules, grabowski_agent_competition=Mock()), \
+                with patch.dict(sys.modules, grabowski_agent_competition=self.agent), \
                         patch.object(i.c, "_planner_contract", create=True), \
                         patch.object(i.review, "_grok_account", create=True), \
                         patch.object(i, "_admission", return_value={"route_id": "route"}), \
@@ -114,7 +154,7 @@ class Interaction(unittest.TestCase):
         lookup = patch("subprocess.run", return_value=Mock(stdout="b"*40+" refs/heads/main"))
         lookup.start()
         self.addCleanup(lookup.stop)
-        with patch.dict(sys.modules, grabowski_agent_competition=Mock()), \
+        with patch.dict(sys.modules, grabowski_agent_competition=self.agent), \
                 patch.object(i.c, "_planner_contract", create=True), \
                 patch.object(i.review, "_grok_account", create=True), \
                 patch.object(i, "_admission", return_value={"route_id": "route"}), \

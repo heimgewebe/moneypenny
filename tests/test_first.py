@@ -212,6 +212,43 @@ class FirstPickup(TestCase):
         self.n.adapter.dispatch.assert_not_called()
         self.n.pickup.assert_not_called()
 
+    def test_initial_validation_sees_committed_preparation_snapshot(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+
+        native = Native.__new__(Native)
+        native.audit_argv = Mock(return_value=self.cfg["argv"])
+        native.client, native.reg, native.v2, native._runtime = Mock(), Mock(), Mock(), Mock()
+        native._store, native.p, native.adapter, native.adapter_module = Mock(), Mock(), Mock(), Mock()
+        native.registry, native.db, native.reader, native._effect = Mock(), Mock(), Mock(), Mock()
+        native.v2.grabowski_handoff.return_value = self.handoff
+        send = native.v2.Dispatcher.return_value.dispatch_run
+        send.return_value = {"dispatch": {"external_id": "native-id"}}
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "wal.db"
+            writer, reader = sqlite3.connect(db), sqlite3.connect(db)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE state (external_state TEXT)")
+                writer.execute("INSERT INTO state VALUES (NULL)")
+                writer.commit()
+                native.reader.run.side_effect = lambda _: dict(
+                    self.run, external_state=reader.execute("SELECT * FROM state").fetchone()[0])
+                native.dispatch_run(self.run, self.handoff, approval, initial_expiry=581)
+                validate = send.call_args.kwargs["validate_prepared"]
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute("UPDATE state SET external_state='dispatching'")
+                with patch("moneypenny.native.time.time", return_value=100):
+                    validate()
+                native.p.prepared_task_leases.assert_not_called()
+                writer.commit()
+                with self.assertRaisesRegex(ValueError, "assignment or frozen handoff"):
+                    validate()
+            finally:
+                reader.close()
+                writer.close()
+
     def test_guarded_dispatch_binds_receipt_and_revalidates_prepared_lease(self):
         native = Native.__new__(Native)
         native.audit_argv = Mock(return_value=self.cfg["argv"])
