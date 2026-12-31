@@ -510,7 +510,12 @@ def first_review(revision: Revision, *, author: str, qualify=None, wait=False,
             check = require_codex_review_preflight(command, provenance["review_route"])
             if not check or check["remote_usage_authenticated"] is not True:
                 raise ValueError("Codex usage unavailable")
-        admission = coding_agent_pre_dispatch_admission(command, cwd=str(path))
+        if prefix[0] == "claude":
+            admission = coding_agent_pre_dispatch_admission(
+                argv, cwd=str(path), decision_review_binding=binding,
+            )
+        else:
+            admission = coding_agent_pre_dispatch_admission(command, cwd=str(path))
         if not _admitted(admission, route, prefix, pools):
             raise ValueError("native review admission denied")
         _bound_workspace(revision, (path, generation, files))
