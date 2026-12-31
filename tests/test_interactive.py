@@ -233,9 +233,11 @@ class Interaction(unittest.TestCase):
         base = "d"*40
         source = i._request(self.scope, self.g, self.obs, base, self.choice)["approval_source"]
         self.assertNotIn("account", source)
-        for wrong in ("e"*40, "bad"):
-            with self.assertRaises(ValueError):
-                i._approval_pin(self.scope, self.g, source, wrong)
+        self.assertIsNone(i._approval_pin(self.scope, self.g, source, "e"*40))
+        with self.assertRaises(ValueError):
+            i._approval_pin(self.scope, self.g, source, "bad")
+        with self.assertRaises(ValueError):
+            i._approval_pin(self.scope, self.g, source[:-1], "e"*40)
         with self.assertRaises(ValueError):
             i._approval_pin(self.scope, self.second, source, base)
         pin = i._approval_pin(self.scope, self.g, source, base)
@@ -258,6 +260,35 @@ class Interaction(unittest.TestCase):
             self.assertEqual(i.cycle(self.n, self.scope)["action"], "WAIT")
             proof.assert_called_once_with(self.choice)
             self.n.pickup.assert_not_called()
+
+    def test_post_claim_baseline_race_returns_only_the_provably_unstarted_run(self):
+        rid = "BUR-RUN-20261230T010000Z-1234567890"
+        self.n.reader.active_runs.return_value = [dict(
+            task_id=self.g.task, attempt=self.g.attempt, worker_id=i.WORKER, run_id=rid)]
+        snaps = [dict(owner_id="bureau-run:"+rid)]
+        st = dict(coordination_sha256="b"*64, coordination=dict(
+            run=dict(envelope_sha256="c"*64), lease=dict(binding=dict(lease_snapshots=snaps))))
+        source = i._request(self.scope, self.g, self.obs, "a"*40, self.choice)["approval_source"]
+        pin = i._approval_pin(self.scope, self.g, source, "e"*40)
+        frozen = (st, self.spec, Path("/repo"), "e"*40, pin)
+        give_back = self.n.p.apply_interactive_assignment
+        give_back.return_value = dict(kind="grabowski_bureau_pickup_release", status="released",
+                                      run_id=rid, owner_id="bureau-run:"+rid)
+        with patch.object(i, "_binding", return_value=frozen), patch.object(i, "_stage") as stage:
+            self.assertEqual(i.cycle(self.n, self.scope)["action"], "RETURNED")
+            give_back.assert_called_once_with(
+                self.n, run_id=rid, worker_id=i.WORKER, attempt=self.g.attempt,
+                envelope_sha256="c"*64, expected_coordination_sha256="b"*64,
+                expected_leases=snaps, return_without_effects=True)
+            stage.assert_not_called()
+            self.n.pickup.assert_not_called()
+            give_back.side_effect = TimeoutError
+            self.assertEqual(i.cycle(self.n, self.scope)["action"], "RECONCILE")
+            stage.assert_not_called()
+        give_back.reset_mock()
+        with patch.object(i, "_binding", side_effect=ValueError("ambiguous")):
+            self.assertEqual(i.cycle(self.n, self.scope)["action"], "RECONCILE")
+            give_back.assert_not_called()
 
     def test_receipt_bound_independent_followup(self):
         agent = Mock()

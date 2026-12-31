@@ -79,7 +79,7 @@ def _planner_contract(contract):
     return prefix
 
 
-def _planner_choice(path):
+def _planner_choice():
     import grabowski_coding_agent_router as router
 
     catalog = router.grabowski_coding_agent_catalog()
@@ -105,7 +105,9 @@ def _planner_choice(path):
                 raise ValueError("unverified provider configuration")
         command = prefix + ["exec", "--sandbox", "read-only", "--ephemeral",
                             "--skip-git-repo-check", "--color", "never", "-"]
-        check = router.coding_agent_pre_dispatch_admission(command, cwd=str(path))
+        # Codex uses the isolated runner and fixed home. The router uses
+        # cwd only for Claude, never select on either repository checkout.
+        check = router.coding_agent_pre_dispatch_admission(command)
         if (check["admitted"] is True and check["matched_route_ids"] == [route]
                 and check["catalog_sha256"] == digest):
             return contract, catalog["review_model_inventory"]["codex"]["account_binding_sha256"]
@@ -127,7 +129,7 @@ def _confirm_codex(choice):
 
 
 def _planner(path):
-    choice = _planner_choice(path)
+    choice = _planner_choice()
     return choice[0] if choice and _confirm_codex(choice) else None
 
 

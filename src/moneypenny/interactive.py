@@ -147,12 +147,14 @@ def _select(native, scope):
 
 def _approval_pin(scope, grant, source, baseline):
     # Read only the original Bureau envelope, including after a lost reply.
-    prefix = f"{scope.source(grant)} {baseline} "
-    pin = source.removeprefix(prefix)
-    if (not re.fullmatch("[0-9a-f]{40}", baseline) or not source.startswith(prefix)
+    original, expected, pin = source.rsplit(" ", 2)
+    if (original != scope.source(grant) or not re.fullmatch("[0-9a-f]{40}", baseline)
+            or not re.fullmatch("[0-9a-f]{40}", expected)
             or not re.fullmatch("[0-9a-f]{64}", pin)):
         raise ValueError("unbound original pickup")
-    return pin
+    # Only a well-formed approval and a permanently different *frozen*
+    # Bureau baseline prove this assignment could never reach _stage.
+    return pin if expected == baseline else None
 
 
 def _binding(native, scope, grant, rid):
@@ -229,7 +231,7 @@ def _generation(native, scope, grant, bound):
 
 def _admission(path, independent, count):
     if not independent:
-        return c._planner_choice(path)
+        return c._planner_choice()
     import grabowski_coding_agent_router as router
 
     catalog = router.grabowski_coding_agent_catalog()
@@ -407,6 +409,28 @@ def _source(native, scope):
     return base if tip == [base, "refs/heads/main"] else None
 
 
+def _continue(native, scope, grant, rid, initial=None):
+    bound = _binding(native, scope, grant, rid)
+    if bound[-1] is not None:
+        if initial is None:
+            return _stage(native, scope, grant, bound)
+        return _stage(native, scope, grant, bound, initial=initial)
+
+    # Every wake sees the same mismatch in the immutable envelope. No
+    # inference from a missing response, capacity change or absent receipt.
+    st = bound[0]
+    co = st["coordination"]
+    run = co["run"]
+    result = native.p.apply_interactive_assignment(
+        native, run_id=rid, worker_id=WORKER, attempt=grant.attempt,
+        envelope_sha256=run["envelope_sha256"], expected_coordination_sha256=st["coordination_sha256"],
+        expected_leases=co["lease"]["binding"]["lease_snapshots"], return_without_effects=True)
+    if (result["kind"] != "grabowski_bureau_pickup_release" or result["status"] != "released"
+            or result["run_id"] != rid or result["owner_id"] != "bureau-run:"+rid):
+        raise ValueError("unverified assignment return")
+    return dict(action="RETURNED", run=rid, task=grant.task, reason="different pickup baseline")
+
+
 def cycle(native, scope):
     try:
         grant, rid = _select(native, scope)
@@ -418,6 +442,7 @@ def cycle(native, scope):
         if not rid:
             import grabowski_agent_competition as agent
             if (not callable(getattr(agent.tasks.resources, "require_bureau_competition_lease", None))
+                    or not callable(getattr(native.p, "apply_interactive_assignment", None))
                     or not callable(getattr(native.v2.Dispatcher, "dispatch_run", None))
                     or not callable(getattr(c, "_planner_contract", None))
                     or not callable(getattr(review, "_grok_account", None))):
@@ -443,9 +468,8 @@ def cycle(native, scope):
                     or answer.get("task_id") != grant.task or not answer.get("run_id")):
                 return dict(action="RECONCILE", task=grant.task)
             rid = answer["run_id"]
-            return _stage(native, scope, grant, _binding(native, scope, grant, rid),
-                          initial=(base, choice))
-        return _stage(native, scope, grant, _binding(native, scope, grant, rid))
+            return _continue(native, scope, grant, rid, initial=(base, choice))
+        return _continue(native, scope, grant, rid)
     except Exception as exc:
         # A lost reply can hide a committed pickup or invocation. Re-enter
         # through Bureau on the next wake, never try a different candidate.
