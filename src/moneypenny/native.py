@@ -61,7 +61,7 @@ class Native:
         self.p._assert_registry_binding(self.binding)
         self.client.pins.check_manifest()
 
-    def operational_frontier(self, repo, capabilities):
+    def operational_frontier(self, repo, capabilities, *, review_tasks=()):
         # Exclude terminal history in Bureau itself. A full historical
         # frontier already exceeds the CLI response limit on repo.grabowski.
         self.verify()
@@ -72,6 +72,13 @@ class Native:
             enforce_runtime_gate=True, runtime_identity=identity)
         rows = dispatcher.frontier(set(capabilities), "repo."+repo,
                                    advisory=False, operational_only=True)
+        # Use the same Bureau decision as what-now, against these live PR
+        # observations. Never remove individual rejection strings in Penny.
+        if review_tasks:
+            for row in rows:
+                if row["task_id"] in review_tasks:
+                    card = dispatcher._what_now_task_card(row, set(capabilities))
+                    row["claim_eligible_with_approval"] = card["claim_eligible_with_approval"]
         self.verify()
         return rows
 

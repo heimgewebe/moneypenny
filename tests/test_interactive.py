@@ -367,3 +367,57 @@ class Interaction(unittest.TestCase):
             cycle.assert_not_called()
             uptake.uptake(Mock(task="OTHER-1"))
             cycle.assert_called_once_with(self.n, self.scope)
+
+    def test_explicit_review_authority_and_bureau_decision_both_required(self):
+        scope = i.Scope.parse(json.dumps(dict(self.raw, policy="review-before-effect")))
+        self.assertNotEqual(scope.source(self.g), self.scope.source(self.g))
+        with self.assertRaises(ValueError):
+            i.Scope.parse(json.dumps(dict(self.raw, policy="break-glass")))
+        cfg = self.spec["execution"]
+        self.assertFalse(scope.permits(self.spec))
+        cfg.update(policy=scope.policy, approval=dict(action_class="repository_mutation",
+                                                       required_level="operator"))
+        self.assertFalse(self.scope.permits(self.spec))
+        self.assertTrue(scope.permits(self.spec))
+        for bad in (None, {}, dict(cfg["approval"], required_level="owner"),
+                    dict(cfg["approval"], action_class="deployment"), dict(cfg["approval"], approved=True)):
+            with patch.dict(cfg, approval=bad):
+                self.assertFalse(scope.permits(self.spec))
+        self.rows[0].update(eligible=False, claim_reasons=["policy"], claim_eligible_with_approval=False)
+        self.assertEqual(i._select(self.n, scope), (None, None))
+        self.rows[0].update(claim_eligible_with_approval=True)
+        self.assertEqual(i._select(self.n, scope), (self.g, None))
+        self.n.operational_frontier.assert_called_with("example", i.CAPS, review_tasks={"A-1", "B-1"})
+        cfg.pop("grabowski_resources")
+        self.assertTrue(scope.permits(self.spec))
+        self.n.contract.return_value = ("h", ["repo:foreign"], ["git"], True)
+        with self.assertRaises(ValueError):
+            i._authority(self.n, scope, self.spec)
+        self.n.pickup.assert_not_called()
+
+    def test_review_wake_waits_for_contrast_then_claims_once(self):
+        from moneypenny import uptake
+        scope = i.Scope.parse(json.dumps(dict(self.raw, policy="review-before-effect")))
+        self.spec["execution"].update(policy=scope.policy, approval=dict(
+            action_class="repository_mutation", required_level="operator"))
+        for row in self.rows:
+            row.update(eligible=False, claim_reasons=["policy"], claim_eligible_with_approval=True)
+        self.n.pickup.return_value = dict(kind="grabowski_bureau_pickup", status="claimed",
+                                          task_id="A-1", run_id="run")
+        with patch.object(uptake, "_require_operator_release"), \
+                patch.object(uptake, "_service_grant", return_value=scope), \
+                patch("moneypenny.native.Native", return_value=self.n), \
+                patch.object(i, "_source", return_value="b"*40), \
+                patch.object(i.c, "_confirm_codex", return_value=True), \
+                patch.object(i, "_admission", side_effect=[self.choice, None, self.choice, self.choice]), \
+                patch.object(i, "_continue", return_value=dict(action="RECONCILE")) as follow:
+            self.assertEqual(uptake.uptake()["action"], "WAIT")
+            self.n.pickup.assert_not_called()
+            self.assertEqual(uptake.uptake()["action"], "RECONCILE")
+            self.n.pickup.assert_called_once()
+            request = self.n.pickup.call_args.args[0]
+            self.assertEqual(request["approval_level"], "operator")
+            self.assertEqual(request["task_id"], self.g.task)
+            self.assertTrue(request["approval_source"].startswith(scope.source(self.g)+" "))
+            self.assertEqual(request["expected_claim"]["expected_task_spec_sha256"], self.g.digest)
+            follow.assert_called_once_with(self.n, scope, self.g, "run", initial=("b"*40, self.choice))

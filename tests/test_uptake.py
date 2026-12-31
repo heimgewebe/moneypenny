@@ -217,3 +217,10 @@ class TestUptake(unittest.TestCase):
         read.return_value = s
         self.assertEqual(u.uptake(work)["action"], "WAIT")
         local.assert_not_called()
+
+    @patch.object(u, "_require_operator_release")
+    @patch.object(u, "_service_grant", return_value=None)
+    @patch.object(u, "_status")
+    def test_no_legacy_run_or_unit_grant_has_no_authority(self, read, grant, check):
+        self.assertEqual(u.uptake(), {"action": "WAIT", "reason": "no operator delegation"})
+        read.assert_not_called()
