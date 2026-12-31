@@ -349,6 +349,23 @@ class FirstPickup(TestCase):
         native._store.mark_dispatch_uncertain.assert_not_called()
         native.adapter.dispatch.assert_not_called()
 
+    def test_observed_external_id_forbids_relaunch_even_while_dispatching(self):
+        native = Native.__new__(Native)
+        native.reg, native.v2, native._runtime = Mock(), Mock(), Mock()
+        native._store, native.adapter, native._effect = Mock(), Mock(), Mock()
+        native.registry, native.db, native.preflight = Mock(), Mock(), Mock()
+        send = native.v2.Dispatcher.return_value.dispatch_run
+        for state in ("dispatching", "dispatch-uncertain", "running"):
+            self.run.update(external_state=state, external_system=SYSTEM, external_id="original")
+            send.side_effect = [RuntimeError("receipt unavailable"), {"dispatch": {"external_id": "original"}}]
+            with self.assertRaises(RuntimeError):
+                native.dispatch_run(self.run, self.handoff, approval)
+            self.assertEqual(native.dispatch_run(self.run, self.handoff, approval), "original")
+        for call in send.call_args_list:
+            self.assertIs(call.kwargs["recover_unstarted"], False)
+        native.preflight.assert_not_called()
+        native.adapter.dispatch.assert_not_called()
+
     def test_uncertain_send_is_receipt_only(self):
         native = Native.__new__(Native)
         native.reg, native.v2, native._runtime = Mock(), Mock(), Mock()

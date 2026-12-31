@@ -265,7 +265,10 @@ class Native:
         # intent do them before the registration lock, but still let Bureau
         # recover an existing receipt if the checkout no longer matches.
         retry_error = None
-        if run["external_state"] == "dispatching" and not run["external_id"]:
+        # A previously observed ID remains receipt-only even if a later
+        # Bureau read no longer exposes it. Never downgrade to a new send.
+        unbound = run["external_id"] is None
+        if unbound and run["external_state"] == "dispatching":
             try:
                 # A prepared intent might still require its first launch.
                 # Preserve receipt lookup even when new execution is forbidden.
@@ -321,7 +324,7 @@ class Native:
             approval=auth, validate_prepared=validate, verify_receipt=receipt,
             # A lost response permits only receipt lookup. No new send
             # without a native proof of non-registration.
-            recover_unstarted=run["external_state"] in (None, "dispatching"))
+            recover_unstarted=unbound and run["external_state"] in (None, "dispatching"))
         return response["dispatch"]["external_id"]
 
     def check_receipt(self, external, handoff):
