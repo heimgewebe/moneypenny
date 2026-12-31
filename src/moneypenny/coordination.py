@@ -174,6 +174,18 @@ def _admission_summary(contract):
     return "Penny admitted planner contract SHA256 " + hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _planner_summary(contract, revision):
+    # Keep the request and prompt stable across upgrades. The native packet
+    # freezes this explanation together with the actual HEAD snapshots.
+    request, _, _ = _identity(revision)
+    return (_admission_summary(contract) + "\nPenny revision " + request.removeprefix("penny-")
+            + " is the operator correlation key for " + revision.repo + "#" + str(revision.pr)
+            + " at Git head " + revision.head + " against main " + revision.base
+            + ". The operator verified the changed paths and attached their committed head"
+              " snapshots, with review.py as supporting context when unchanged."
+              " Assess this candidate architecture. A separate reviewer checks the full diff.")
+
+
 def _refused(status, identifier, request):
     # The operator binds this outcome to the exact exception before the
     # first reservation. A missing manifest or an empty search alone proves nothing.
@@ -240,7 +252,7 @@ def _plan(revision, path, validate, generation, *, successor=False):
                 native.grabowski_agent_competition_start(
                     request_id=request, provider="codex", mode="contrast", route_id=admission["route_id"],
                     repository=str(path), expected_head=revision.head, task=prompt,
-                    primary_summary=_admission_summary(admission),
+                    primary_summary=_planner_summary(admission, revision),
                     allowed_paths=paths, context_paths=paths, timeout_seconds=600,
                     max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
         except Exception as exc:
@@ -275,8 +287,11 @@ def _plan(revision, path, validate, generation, *, successor=False):
                     return {"action": "reconcile", "planner": identifier}
                 manifest = native._validated_manifest(identifier)
                 packet = native._validated_packet(identifier)
+                # Existing receipts remain bound by the original packet digest.
+                contract = manifest["route_contract"]
                 if (packet["packet_sha256"] != manifest["packet_sha256"]
-                        or packet["primary_summary"] != _admission_summary(manifest["route_contract"])):
+                        or packet["primary_summary"] not in (
+                            _planner_summary(contract, revision), _admission_summary(contract))):
                     return {"action": "reconcile", "planner": identifier, "reason": "unverified planner admission"}
                 return _decision(status, revision, path, identifier, manifest, admission,
                                  successor=successor)

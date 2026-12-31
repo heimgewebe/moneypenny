@@ -117,7 +117,12 @@ class Coordination(unittest.TestCase):
         native.grabowski_agent_competition_status.return_value = dict(s, manifest_present=True)
         with patch.dict(sys.modules, grabowski_agent_competition=native), patch.object(c, "_planner") as plan:
             self.assertEqual(c._plan(r, Path("/test"), Mock(), [])["action"], "REVIEW")
-            # A different admission, a pre-upgrade packet or a swapped packet
+            with patch.dict(packet, primary_summary=c._planner_summary(contract, r)):
+                self.assertEqual(c._plan(r, Path("/test"), Mock(), [])["action"], "REVIEW")
+            other = c._planner_summary(contract, replace(r, base="d"*40))
+            with patch.dict(packet, primary_summary=other):
+                self.assertEqual(c._plan(r, Path("/test"), Mock(), [])["action"], "reconcile")
+            # A different admission, missing evidence or a swapped packet
             # must never become actionable on a later wake.
             for field, value in (("primary_summary", c._admission_summary(dict(contract, route_id="other"))),
                                  ("primary_summary", ""), ("packet_sha256", "9" * 64)):
@@ -147,7 +152,13 @@ class Coordination(unittest.TestCase):
             plan.assert_called_once()
             native.grabowski_agent_competition_start.assert_called_once()
             self.assertEqual(native.grabowski_agent_competition_start.call_args.kwargs["primary_summary"],
-                             c._admission_summary(plan.return_value))
+                             c._planner_summary(plan.return_value, target()))
+            args = native.grabowski_agent_competition_start.call_args.kwargs
+            request, prompt, _ = c._identity(target())
+            self.assertEqual((args["request_id"], args["task"]), (request, prompt))
+            for value in (request.removeprefix("penny-"), target().head, target().base,
+                          target().repo + "#9"):
+                self.assertIn(value, args["primary_summary"])
             guard.assert_called_once_with({"expires_at_unix": 4102444800}, repo=target().repo,
                                           workspace=Path.cwd(), runtime_seconds=780, keys=["a", "b"])
 
