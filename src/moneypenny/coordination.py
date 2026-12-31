@@ -79,7 +79,7 @@ def _planner_contract(contract):
     return prefix
 
 
-def _planner(path):
+def _planner_choice():
     import grabowski_coding_agent_router as router
 
     catalog = router.grabowski_coding_agent_catalog()
@@ -103,23 +103,34 @@ def _planner(path):
             config = tomllib.loads(settings.read_text())
             if config.get("model_provider", "openai") != "openai" or config.get("profile"):
                 raise ValueError("unverified provider configuration")
-        from grabowski_codex_preflight import _check_protocol, CodexPreflightDenied
-        try:
-            live = _check_protocol(
-                ["/run/current-system/sw/bin/env", "-i", "HOME=" + os.environ["HOME"],
-                 "PATH=" + os.environ["PATH"], "codex", "app-server"],
-                model=None, effort=None)
-        except CodexPreflightDenied:
-            return None
-        if not _same_account(live, catalog["review_model_inventory"]["codex"], model):
-            return None
         command = prefix + ["exec", "--sandbox", "read-only", "--ephemeral",
                             "--skip-git-repo-check", "--color", "never", "-"]
-        check = router.coding_agent_pre_dispatch_admission(command, cwd=str(path))
+        # Codex uses the isolated runner and fixed home. The router uses
+        # cwd only for Claude, never select on either repository checkout.
+        check = router.coding_agent_pre_dispatch_admission(command)
         if (check["admitted"] is True and check["matched_route_ids"] == [route]
                 and check["catalog_sha256"] == digest):
-            return contract
+            return contract, catalog["review_model_inventory"]["codex"]["account_binding_sha256"]
     return None
+
+
+def _confirm_codex(choice):
+    from grabowski_codex_preflight import _check_protocol, CodexPreflightDenied
+
+    contract, account = choice
+    try:
+        live = _check_protocol(
+            ["/run/current-system/sw/bin/env", "-i", "HOME=" + os.environ["HOME"],
+             "PATH=" + os.environ["PATH"], "codex", "app-server"],
+            model=None, effort=None)
+    except CodexPreflightDenied:
+        return False
+    return _same_account(live, {"account_binding_sha256": account}, contract["model"])
+
+
+def _planner(path):
+    choice = _planner_choice()
+    return choice[0] if choice and _confirm_codex(choice) else None
 
 
 def _decision(status, revision, path, identifier, manifest, admission=None, *, successor=False):
@@ -172,6 +183,19 @@ def _admission_summary(contract):
     # The identifier remains stable across changes of route and capacity.
     raw = json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return "Penny admitted planner contract SHA256 " + hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _planner_summary(contract, revision):
+    # _identity already includes revision.base in the request AND prompt.
+    # A moved base is a different revision even if the PR head is unchanged.
+    # Keep the original key for each frozen pair across software upgrades.
+    request, _, _ = _identity(revision)
+    return (_admission_summary(contract) + "\nPenny revision " + request.removeprefix("penny-")
+            + " is the operator correlation key for " + revision.repo + "#" + str(revision.pr)
+            + " at Git head " + revision.head + " against main " + revision.base
+            + ". The operator verified the changed paths and attached their committed head"
+              " snapshots, with review.py as supporting context when unchanged."
+              " Assess this candidate architecture. A separate reviewer checks the full diff.")
 
 
 def _refused(status, identifier, request):
@@ -240,7 +264,7 @@ def _plan(revision, path, validate, generation, *, successor=False):
                 native.grabowski_agent_competition_start(
                     request_id=request, provider="codex", mode="contrast", route_id=admission["route_id"],
                     repository=str(path), expected_head=revision.head, task=prompt,
-                    primary_summary=_admission_summary(admission),
+                    primary_summary=_planner_summary(admission, revision),
                     allowed_paths=paths, context_paths=paths, timeout_seconds=600,
                     max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
         except Exception as exc:
@@ -275,8 +299,11 @@ def _plan(revision, path, validate, generation, *, successor=False):
                     return {"action": "reconcile", "planner": identifier}
                 manifest = native._validated_manifest(identifier)
                 packet = native._validated_packet(identifier)
+                # Existing receipts remain bound by the original packet digest.
+                contract = manifest["route_contract"]
                 if (packet["packet_sha256"] != manifest["packet_sha256"]
-                        or packet["primary_summary"] != _admission_summary(manifest["route_contract"])):
+                        or packet["primary_summary"] not in (
+                            _planner_summary(contract, revision), _admission_summary(contract))):
                     return {"action": "reconcile", "planner": identifier, "reason": "unverified planner admission"}
                 return _decision(status, revision, path, identifier, manifest, admission,
                                  successor=successor)
