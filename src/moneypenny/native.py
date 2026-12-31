@@ -95,8 +95,14 @@ class Native:
         return self.client.snapshot(task)
 
     def spec(self, approval, *, historical):
-        row = (self.reader.task_spec_by_digest(approval.task, approval.digest)
-               if historical else self.reader.task_spec(approval.task))
+        if historical:
+            # A -> B -> A can reproduce a digest at a different revision.
+            # Bureau validates the exact immutable revision on its own reader.
+            from contextlib import closing
+            with closing(self.reader.connect()) as db:
+                row = self.v2.task_specs.get_revision(db, approval.task, approval.revision)
+        else:
+            row = self.reader.task_spec(approval.task)
         if (not row or row["revision"] != approval.revision or row["spec_sha256"] != approval.digest
                 or row["spec"]["id"] != approval.task):
             raise ValueError("TaskSpec changed")

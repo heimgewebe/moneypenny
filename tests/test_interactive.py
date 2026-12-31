@@ -215,6 +215,18 @@ class Interaction(unittest.TestCase):
             self.assertEqual(i._generation(self.n, self.scope, self.g, bound), snapshot)
             self.n.workspace.assert_called_once_with(run)
             lookup.assert_not_called()
+            # Both proposal and contrast revalidate the active assignment.
+            # New frontier revisions cannot replace or strand its frozen task.
+            moved = dict(vars(self.obs), active_run_id="r", spec_revision=4, spec_sha256="f"*64)
+            self.n.observe.return_value = Observation(**moved)
+            self.assertEqual(i._generation(self.n, self.scope, self.g, bound), snapshot)
+            for change in (dict(active_run_id=None), dict(active_run_id="other"), dict(status="failed"),
+                           dict(task_id="OTHER"), dict(external_state="dispatching")):
+                self.n.observe.return_value = Observation(**dict(moved, **change))
+                with self.assertRaisesRegex(ValueError, "active assignment"):
+                    i._generation(self.n, self.scope, self.g, bound)
+            self.n.pickup.assert_not_called()
+            self.n.p.apply_interactive_assignment.assert_not_called()
 
     def test_changed_admission_or_crossed_pickup_cannot_start(self):
         live = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),

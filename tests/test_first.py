@@ -369,6 +369,23 @@ class FirstPickup(TestCase):
         self.assertEqual(first(self.n, approval)["reason"], "observation unavailable")
         self.n.pickup.assert_not_called()
 
+    def test_historical_spec_uses_approved_revision_even_if_digest_recurs(self):
+        n = Native.__new__(Native)
+        n.reader, n.v2 = Mock(), Mock()
+        original = dict(id=approval.task)
+        revision = n.v2.task_specs.get_revision
+        revision.return_value = dict(revision=2, spec_sha256=approval.digest, spec=original)
+        n.reader.task_spec.return_value = dict(revision=4, spec_sha256=approval.digest, spec=original)
+        self.assertEqual(n.spec(approval, historical=True), original)
+        revision.assert_called_once_with(n.reader.connect.return_value, approval.task, 2)
+        n.reader.connect.return_value.close.assert_called_once()
+        n.reader.task_spec_by_digest.assert_not_called()
+        with self.assertRaises(ValueError):
+            n.spec(approval, historical=False)
+        for update in (dict(revision=4), dict(spec_sha256="b"*64), dict(spec=dict(id="OTHER"))):
+            with patch.dict(revision.return_value, update), self.assertRaises(ValueError):
+                n.spec(approval, historical=True)
+
     def test_recover_original_after_spec_change(self):
         self.n.observe.return_value = replace(obs, active_run_id=rid, spec_revision=3,
                                               spec_sha256="e" * 64, status="failed")

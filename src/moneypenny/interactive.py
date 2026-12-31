@@ -218,9 +218,12 @@ def _generation(native, scope, grant, bound):
             or snapshot["expires_at_unix"] <= time.time()+SECONDS+180):
         raise ValueError("short or foreign lease")
     obs = native.observe(grant.task)
-    if (obs.status != "ok" or obs.active_run_id != run["run_id"]
-            or obs.spec_revision != grant.revision or obs.spec_sha256 != grant.digest):
-        raise ValueError("task changed after pickup")
+    # Snapshot revision belongs to the current frontier. The assignment
+    # already pins its historical revision, digest and task in _binding;
+    # submit re-reads that exact envelope for both proposal and contrast.
+    if (obs.status != "ok" or obs.task_id != grant.task
+            or obs.active_run_id != run["run_id"] or obs.external_state is not None):
+        raise ValueError("active assignment changed after pickup")
     native.workspace(run)
     # The committed workspace, not a later origin/main, owns this baseline.
     if not _origin(native, scope):
