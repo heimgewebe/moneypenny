@@ -65,7 +65,7 @@ class Scope:
                                      "grabowski_resources"}))
 
 
-def _request(scope, grant, obs):
+def _expected(grant, obs):
     if (obs.status != "ok" or obs.active_run_id is not None or not obs.observation_sha256
             or obs.declared_state != "ready" or obs.status_state not in (None, "ready")
             or obs.task_id != grant.task or obs.spec_sha256 != grant.digest
@@ -74,10 +74,22 @@ def _request(scope, grant, obs):
         raise ValueError("interactive claim changed")
     cas = ClaimExpectation(grant.task, grant.revision, grant.digest, "ready",
                            grant.attempt, obs.observation_sha256)
+    return cas.expected_claim()
+
+
+def _route_pin(choice):
+    contract, account = choice
+    # A quota refresh may change the catalog digest, never the chosen
+    # model, route or account for an existing Bureau assignment.
+    return _digest([contract["route_id"], contract["model"], account])
+
+
+def _request(scope, grant, obs, base, choice):
+    source = f"{scope.source(grant)} {base} {_route_pin(choice)}"
     return dict(worker_id=WORKER, task_id=grant.task, kind="interactive-agent",
-                capabilities=list(CAPS), expected_claim=cas.expected_claim(),
+                capabilities=list(CAPS), expected_claim=_expected(grant, obs),
                 create_workspace=True, lease_ttl_seconds=3600,
-                approval_level="operator", approval_source=scope.source(grant))
+                approval_level="operator", approval_source=source)
 
 
 def _prompt(spec, independent):
@@ -124,13 +136,23 @@ def _select(native, scope):
         if obs.active_run_id:
             continue
         try:
-            _request(scope, grant, obs)
+            _expected(grant, obs)
         except ValueError:
             continue
         spec = native.spec(grant, historical=False)
         if scope.permits(spec) and _exportable(spec):
             return grant, None
     return None, None
+
+
+def _approval_pin(scope, grant, source, baseline):
+    # Read only the original Bureau envelope, including after a lost reply.
+    prefix = f"{scope.source(grant)} {baseline} "
+    pin = source.removeprefix(prefix)
+    if (not re.fullmatch("[0-9a-f]{40}", baseline) or not source.startswith(prefix)
+            or not re.fullmatch("[0-9a-f]{64}", pin)):
+        raise ValueError("unbound original pickup")
+    return pin
 
 
 def _binding(native, scope, grant, rid):
@@ -151,7 +173,7 @@ def _binding(native, scope, grant, rid):
                 "envelope_sha256", "workspace_path", "workspace_branch", "state"))
             or approval["approved"] is not True or approval["level"] != "operator"
             or approval["reviewer"] != WORKER or approval["reference"] != rid
-            or approval["task_id"] != grant.task or approval["source"] != scope.source(grant)):
+            or approval["task_id"] != grant.task):
         raise ValueError("foreign interactive assignment")
     spec = native.spec(grant, historical=True)
     typed = native.v2._task_from_authoritative_spec(spec, "", decoded_json=True)
@@ -163,7 +185,8 @@ def _binding(native, scope, grant, rid):
     if (not re.fullmatch(r"BUR-RUN-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{10}", rid)
             or plan["workspace_path"] != str(path) or plan["repository"] != str(scope.root)):
         raise ValueError("unbound worktree")
-    return st, spec, path, plan["baseline_commit"]
+    head = plan["baseline_commit"]
+    return st, spec, path, head, _approval_pin(scope, grant, approval["source"], head)
 
 
 def _authority(native, scope, spec):
@@ -177,7 +200,7 @@ def _authority(native, scope, spec):
 
 
 def _generation(native, scope, grant, bound):
-    st, _, path, head = bound
+    st, _, path, head, _ = bound
     co = st["coordination"]
     run, lease = co["run"], co["lease"]
     if (not st["execution_binding"]["actively_bound"] or st["execution_binding"]["external_binding"]["present"]
@@ -246,7 +269,7 @@ def _contract(contract, independent):
 def _stage(native, scope, grant, bound, previous=None, *, successor=False, initial=None):
     import grabowski_agent_competition as agent
 
-    st, spec, path, head = bound
+    st, spec, path, head, pin = bound
     rid = st["run_id"]
     independent = previous is not None
     provider, mode = ("grok", "contrast") if independent else ("codex", "competitor")
@@ -273,8 +296,9 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
             selected = _admission(path, independent, len(scope.files))
         if not selected:
             return dict(result, action="WAIT", reason="no eligible subscription")
-        # Account identity participates in the final comparison only.
-        # The frozen route contract and exported prompt stay unchanged.
+        if not independent and _route_pin(selected) != pin:
+            return dict(result, action="WAIT", reason="original subscription route unavailable")
+        # Never put the account or local binding in provider context.
         contract, _ = selected
         # Reuse the native provider slot across services and concurrent wakes.
         # A lost start reply retains it until its bounded expiry. The durable
@@ -282,7 +306,7 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
         def preflight():
             if _admission(path, independent, len(scope.files)) != selected:
                 raise ValueError("provider admission changed")
-            if not independent and not c._confirm_codex(selected):
+            if not independent and initial is None and not c._confirm_codex(selected):
                 raise ValueError("unverified Codex account")
             if agent.operator._redact(prompt) != prompt or agent.operator._redact(context) != context:
                 raise ValueError("non-exportable assignment")
@@ -406,10 +430,10 @@ def cycle(native, scope):
             if not base:
                 return dict(action="WAIT", reason="unsupported origin or stale local main")
             agent._context(scope.root, base, list(scope.files), list(scope.files), [])
-            req = _request(scope, grant, native.observe(grant.task))
             choice = _admission(scope.root, False, len(scope.files))
-            if not choice:
+            if not choice or not c._confirm_codex(choice):
                 return dict(action="WAIT", reason="no included agent available")
+            req = _request(scope, grant, native.observe(grant.task), base, choice)
             native.verify()
             # Grabowski commits the intent through Bureau, which excludes
             # any other active run for WORKER in the same write transaction,

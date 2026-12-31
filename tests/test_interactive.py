@@ -12,6 +12,8 @@ from moneypenny.bureau import Observation
 
 class Interaction(unittest.TestCase):
     def setUp(self):
+        self.choice = (dict(route_id="approved", model="codex", quota_pools=["openai-agentic"]), "account")
+        self.pin = i._route_pin(self.choice)
         self.agent = Mock()
         self.agent.operator._redact.side_effect = lambda value: value
         provider = patch.dict(sys.modules, grabowski_agent_competition=self.agent)
@@ -41,7 +43,7 @@ class Interaction(unittest.TestCase):
     def test_exact_snapshot_and_foreign_work(self):
         self.assertEqual(i._select(self.n, self.scope), (self.g, None))
         self.assertIn("--live-pr", self.n.client.full.call_args.args)
-        req = i._request(self.scope, self.g, self.obs)
+        req = i._request(self.scope, self.g, self.obs, "b"*40, self.choice)
         self.assertEqual(req["expected_claim"], dict(expected_task_revision=3, attempt=10,
                          expected_task_state="ready", expected_task_spec_sha256="a"*64))
         self.assertEqual(req["kind"], "interactive-agent")
@@ -118,7 +120,7 @@ class Interaction(unittest.TestCase):
 
     def test_contrast_account_change_before_submit(self):
         bound = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
-                 self.spec, Path("/repo"), "d"*40)
+                 self.spec, Path("/repo"), "d"*40, self.pin)
         contract = {"route_id":"approved", "quota_pools":["grok-com"]}
         self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
         with patch.object(i, "_admission", side_effect=[(contract,"old"), (contract,"new")]), \
@@ -137,7 +139,7 @@ class Interaction(unittest.TestCase):
                 with patch.dict(sys.modules, grabowski_agent_competition=self.agent), \
                         patch.object(i.c, "_planner_contract", create=True), \
                         patch.object(i.review, "_grok_account", create=True), \
-                        patch.object(i, "_admission", return_value={"route_id": "route"}), \
+                        patch.object(i, "_admission", return_value=self.choice), \
                         patch.object(i, "_binding"), patch.object(i, "_stage", return_value={"action":"RECONCILE"}):
                     result = i.cycle(self.n, self.scope)
                     self.assertEqual(result, dict(action="WAIT", reason="unsupported origin or stale local main"))
@@ -148,6 +150,9 @@ class Interaction(unittest.TestCase):
             self.n.reader.active_runs.return_value = [dict(task_id="A-1", worker_id=i.WORKER,
                                                           attempt=10, run_id="original")]
             raise TimeoutError
+        confirm = patch.object(i.c, "_confirm_codex", return_value=True)
+        proof = confirm.start()
+        self.addCleanup(confirm.stop)
         self.n.pickup.side_effect = lost
         self.n.v2._git.side_effect = lambda repo, *argv: Mock(
             stdout="git@github.com:heimgewebe/example.git" if argv[0] == "remote" else "b"*40)
@@ -157,11 +162,12 @@ class Interaction(unittest.TestCase):
         with patch.dict(sys.modules, grabowski_agent_competition=self.agent), \
                 patch.object(i.c, "_planner_contract", create=True), \
                 patch.object(i.review, "_grok_account", create=True), \
-                patch.object(i, "_admission", return_value={"route_id": "route"}), \
+                patch.object(i, "_admission", return_value=self.choice), \
                 patch.object(i, "_binding"), patch.object(i, "_stage", return_value={"action":"RECONCILE"}):
             self.assertEqual(i.cycle(self.n, self.scope)["error"], "TimeoutError")
             self.assertEqual(i.cycle(self.n, self.scope)["action"], "RECONCILE")
             self.n.pickup.assert_called_once()
+            proof.assert_called_once_with(self.choice)
 
     def test_response_loss_after_reservation_cannot_resubmit(self):
         agent = Mock()
@@ -172,10 +178,10 @@ class Interaction(unittest.TestCase):
         agent.grabowski_agent_competition_start.side_effect = TimeoutError
         agent.grabowski_agent_competition_status.return_value = dict(lifecycle_state="task_start_outcome_unknown")
         bound = (dict(run_id="rid", coordination=dict(run=dict(task_sha256="h", envelope_sha256="c"*64))),
-                 self.spec, Path("/repo"), "d"*40)
+                 self.spec, Path("/repo"), "d"*40, self.pin)
         with patch.dict(sys.modules, grabowski_agent_competition=agent), \
                 patch.object(i, "_binding", return_value=bound), patch.object(i, "_generation"), \
-                patch.object(i, "_admission", return_value=({"route_id":"approved", "quota_pools":["openai-agentic"]}, "account")) as admit, \
+                patch.object(i, "_admission", return_value=self.choice) as admit, \
                 patch.object(i.review, "_reserved_review", side_effect=lambda p,r,f,s,wait: (f(),s())), \
                 patch.object(i.c, "_admission_summary", create=True, return_value="verified"), \
                 patch.object(i.c, "_refused", create=True, return_value=False):
@@ -183,7 +189,7 @@ class Interaction(unittest.TestCase):
                 with self.assertRaises(TimeoutError):
                     i._stage(self.n, self.scope, self.g, bound,
                              initial=(bound[3], admit.return_value))
-                confirm.assert_called_once_with(admit.return_value)
+                confirm.assert_not_called()
             for _ in range(2):
                 result = i._stage(self.n, self.scope, self.g, bound)
                 self.assertEqual(result["action"], "RECONCILE")
@@ -203,7 +209,7 @@ class Interaction(unittest.TestCase):
         state = dict(coordination=dict(status="coordinated", blocking=False, run=run, lease=lease),
                      execution_binding=dict(actively_bound=True, external_binding=dict(present=False)))
         self.n.observe.return_value = Observation(**dict(vars(self.obs), active_run_id="r"))
-        bound = (state, self.spec, path, "d"*40)
+        bound = (state, self.spec, path, "d"*40, self.pin)
         with patch.object(i, "_source", return_value="e"*40) as lookup, patch.object(
                 i, "_origin", return_value="git@github.com:heimgewebe/example.git"):
             self.assertEqual(i._generation(self.n, self.scope, self.g, bound), snapshot)
@@ -212,21 +218,51 @@ class Interaction(unittest.TestCase):
 
     def test_changed_admission_or_crossed_pickup_cannot_start(self):
         live = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
-                self.spec, Path("/repo"), "d"*40)
-        contract = dict(route_id="approved", quota_pools=["openai-agentic"])
+                self.spec, Path("/repo"), "d"*40, self.pin)
+        contract = self.choice[0]
         self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
         with patch.object(i, "_admission", return_value=(contract, "new")), patch.object(
                 i.review, "_reserved_review", side_effect=lambda p,r,f,s,wait: (f(),s())):
             for head, message in (("e"*40, "different pickup baseline"),
                                   ("d"*40, "provider admission changed")):
                 with self.assertRaisesRegex(ValueError, message):
-                    i._stage(self.n, self.scope, self.g, live, initial=(head, (contract, "old")))
+                    i._stage(self.n, self.scope, self.g, live, initial=(head, self.choice))
         self.agent.grabowski_agent_competition_start.assert_not_called()
+
+    def test_lost_reply_preserves_original_baseline_and_account(self):
+        base = "d"*40
+        source = i._request(self.scope, self.g, self.obs, base, self.choice)["approval_source"]
+        self.assertNotIn("account", source)
+        for wrong in ("e"*40, "bad"):
+            with self.assertRaises(ValueError):
+                i._approval_pin(self.scope, self.g, source, wrong)
+        with self.assertRaises(ValueError):
+            i._approval_pin(self.scope, self.second, source, base)
+        pin = i._approval_pin(self.scope, self.g, source, base)
+        live = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
+                self.spec, Path("/repo"), base, pin)
+        self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        for changed in ((self.choice[0], "other"), (dict(self.choice[0], route_id="other"), "account"),
+                        (dict(self.choice[0], model="other"), "account")):
+            with patch.object(i, "_admission", return_value=changed), patch.object(
+                    i.review, "_reserved_review") as reserve:
+                result = i._stage(self.n, self.scope, self.g, live)
+                self.assertEqual(result["action"], "WAIT")
+                reserve.assert_not_called()
+        self.agent.grabowski_agent_competition_start.assert_not_called()
+
+    def test_invalid_live_account_consumes_no_claim(self):
+        with patch.object(i, "_source", return_value="b"*40), patch.object(
+                i, "_admission", return_value=self.choice), patch.object(
+                i.c, "_confirm_codex", return_value=False) as proof:
+            self.assertEqual(i.cycle(self.n, self.scope)["action"], "WAIT")
+            proof.assert_called_once_with(self.choice)
+            self.n.pickup.assert_not_called()
 
     def test_receipt_bound_independent_followup(self):
         agent = Mock()
         bound = (dict(run_id="rid", coordination=dict(run=dict(task_sha256="h", envelope_sha256="c"*64))),
-                 self.spec, Path("/repo"), "d"*40)
+                 self.spec, Path("/repo"), "d"*40, self.pin)
         records, packets, receipts = {}, {}, {}
         def lookup(provider, mode, digest, req):
             route = dict(route_id=provider+"-high", model=provider, catalog_sha256="e"*64,
