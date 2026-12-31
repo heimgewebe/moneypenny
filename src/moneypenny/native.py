@@ -61,6 +61,20 @@ class Native:
         self.p._assert_registry_binding(self.binding)
         self.client.pins.check_manifest()
 
+    def operational_frontier(self, repo, capabilities):
+        # Exclude terminal history in Bureau itself. A full historical
+        # frontier already exceeds the CLI response limit on repo.grabowski.
+        self.verify()
+        identity = self._runtime.bureau_runtime_identity(self.registry, state_path=self.db)
+        self.client.pins.verify(identity)
+        dispatcher = self.v2.Dispatcher(
+            self.v2.Registry.load(self.registry), self.reader,
+            enforce_runtime_gate=True, runtime_identity=identity)
+        rows = dispatcher.frontier(set(capabilities), "repo."+repo,
+                                   advisory=False, operational_only=True)
+        self.verify()
+        return rows
+
     def survey(self):
         rows = self.client.full("frontier", "--resource", "repo.moneypenny")["result"]
         ready = [r["task_id"] for r in rows if r["effective_state"] == "ready"]

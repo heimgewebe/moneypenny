@@ -124,6 +124,24 @@ class FirstPickup(TestCase):
         with self.assertRaises(ValueError):
             approval.request(obs, ["unavailable"], False)
 
+    def test_operational_frontier_uses_read_only_bureau_with_live_pr_checks(self):
+        n = Native.__new__(Native)
+        n.verify, n._runtime, n.client, n.v2 = Mock(), Mock(), Mock(), Mock()
+        n.registry, n.reader, n.db = Mock(), Mock(), Mock()
+        rows = n.operational_frontier("example", ("git", "python"))
+        identity = n._runtime.bureau_runtime_identity.return_value
+        n.client.pins.verify.assert_called_once_with(identity)
+        n.v2.Dispatcher.assert_called_once_with(n.v2.Registry.load.return_value, n.reader,
+            enforce_runtime_gate=True, runtime_identity=identity)
+        frontier = n.v2.Dispatcher.return_value.frontier
+        frontier.assert_called_once_with({"git", "python"}, "repo.example",
+                                         advisory=False, operational_only=True)
+        self.assertIs(rows, frontier.return_value)
+        self.assertEqual(n.verify.call_count, 2)
+        n.verify.side_effect = [None, ValueError("release changed")]
+        with self.assertRaisesRegex(ValueError, "release changed"):
+            n.operational_frontier("example", ("git",))
+
     def test_survey_never_claims(self):
         first(self.n, None)
         self.n.survey.assert_called_once()

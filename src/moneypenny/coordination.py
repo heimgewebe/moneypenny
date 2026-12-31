@@ -186,8 +186,9 @@ def _admission_summary(contract):
 
 
 def _planner_summary(contract, revision):
-    # Keep the request and prompt stable across upgrades. The native packet
-    # freezes this explanation together with the actual HEAD snapshots.
+    # _identity already includes revision.base in the request AND prompt.
+    # A moved base is a different revision even if the PR head is unchanged.
+    # Keep the original key for each frozen pair across software upgrades.
     request, _, _ = _identity(revision)
     return (_admission_summary(contract) + "\nPenny revision " + request.removeprefix("penny-")
             + " is the operator correlation key for " + revision.repo + "#" + str(revision.pr)

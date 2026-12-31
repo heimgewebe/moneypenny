@@ -28,7 +28,7 @@ class Interaction(unittest.TestCase):
         self.rows = [dict(task_id=g.task, eligible=True, effective_state="ready",
                           claim_reasons=[], claim_resources=["repo.example"])
                      for g in (self.g, self.second)]
-        n.client.full.return_value = dict(result=self.rows)
+        n.operational_frontier.return_value = self.rows
         self.spec = dict(title="Read the contract", goal="Fix the example", acceptance=[dict(assertion="works")],
                          claims=[dict(resource="repo.example", mode="write", isolation="worktree")],
                          execution=dict(mode="interactive-agent", policy="autonomous",
@@ -42,7 +42,7 @@ class Interaction(unittest.TestCase):
 
     def test_exact_snapshot_and_foreign_work(self):
         self.assertEqual(i._select(self.n, self.scope), (self.g, None))
-        self.assertIn("--live-pr", self.n.client.full.call_args.args)
+        self.n.operational_frontier.assert_called_once_with("example", i.CAPS)
         req = i._request(self.scope, self.g, self.obs, "b"*40, self.choice)
         self.assertEqual(req["expected_claim"], dict(expected_task_revision=3, attempt=10,
                          expected_task_state="ready", expected_task_spec_sha256="a"*64))
@@ -88,7 +88,7 @@ class Interaction(unittest.TestCase):
         with patch.object(i, "_binding", return_value="bound"), patch.object(i, "_stage") as stage:
             i.cycle(self.n, self.scope)
             stage.assert_called_once_with(self.n, self.scope, self.g, "bound")
-        self.n.client.full.assert_not_called()
+        self.n.operational_frontier.assert_not_called()
         self.n.pickup.assert_not_called()
         self.n.reader.active_runs.return_value = [row, row]
         with self.assertRaises(ValueError):

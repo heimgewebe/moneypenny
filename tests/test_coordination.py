@@ -134,6 +134,25 @@ class Coordination(unittest.TestCase):
             plan.assert_not_called()
             native.grabowski_agent_competition_start.assert_not_called()
 
+    def test_changed_main_is_a_distinct_native_lookup_even_with_the_same_head(self):
+        first = target()
+        moved = replace(first, base="d"*40)
+        native = Mock()
+        native._competition_id.side_effect = lambda provider, mode, digest, request: digest + request
+        native.grabowski_agent_competition_status.side_effect = TimeoutError
+        with patch.dict(sys.modules, grabowski_agent_competition=native), patch.object(c, "_planner") as plan:
+            for revision in (first, moved, first):
+                self.assertEqual(c._plan(revision, Path("/test"), Mock(), [])["action"], "reconcile")
+        calls = native.grabowski_agent_competition_status.call_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertNotEqual(calls[0], calls[1])
+        self.assertEqual(calls[0], calls[2])
+        for revision, lookup in zip((first, moved), calls):
+            request, _, digest = c._identity(revision)
+            self.assertEqual(lookup.args, (digest + request,))
+        plan.assert_not_called()
+        native.grabowski_agent_competition_start.assert_not_called()
+
     def test_uncertain_native_start_has_no_fallback(self):
         native = Mock()
         native._competition_dir.return_value.lstat.side_effect = [FileNotFoundError(), None]

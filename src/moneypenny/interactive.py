@@ -125,8 +125,7 @@ def _select(native, scope):
         raise ValueError("reconcile existing delegated assignment")
     options = {g.task: g for g in scope.grants}
     # Preserve Bureau ordering. Local advisory PR scope alone is insufficient.
-    caps = [arg for cap in CAPS for arg in ("--capability", cap)]
-    rows = native.client.full("frontier", "--resource", "repo."+scope.repo, "--live-pr", *caps)["result"]
+    rows = native.operational_frontier(scope.repo, CAPS)
     for row in rows:
         grant = options.get(row["task_id"])
         if (grant is None or row["eligible"] is not True or row["effective_state"] != "ready"
