@@ -26,10 +26,14 @@ class Scope:
     repo: str
     files: tuple
     grants: tuple
+    policy: str = "autonomous"
 
     @classmethod
     def parse(cls, raw):
         obj = json.loads(raw)
+        policy = obj.pop("policy", "autonomous")
+        if policy not in ("autonomous", "review-before-effect"):
+            raise ValueError("invalid delegated policy")
         if set(obj) != {"repo", "files", "tasks"}:
             raise ValueError("unexpected delegation fields")
         repo, files, tasks = obj["repo"], obj["files"], obj["tasks"]
@@ -44,25 +48,42 @@ class Scope:
         grants = tuple(LocalApproval(*row) for row in tasks)
         if len(set(g.task for g in grants)) != len(grants):
             raise ValueError("ambiguous task delegation")
-        return cls(repo, tuple(sorted(files)), grants)
+        return cls(repo, tuple(sorted(files)), grants, policy)
 
     @property
     def root(self):
         return Path.home() / "repos" / self.repo
 
     def source(self, grant):
-        return "Penny interactive " + _digest([self.repo, self.files, vars(grant)])
+        # Preserve request identities for deployments predating review grants.
+        identity = [self.repo, self.files, vars(grant)]
+        if self.policy != "autonomous":
+            identity.append(self.policy)
+        return "Penny interactive " + _digest(identity)
 
     def permits(self, spec):
         cfg = spec["execution"]
+        allowed = {"mode", "policy", "preferred_host", "working_repository", "grabowski_resources"}
+        if self.policy == "review-before-effect":
+            approval = cfg.get("approval")
+            if (not isinstance(approval, dict) or approval.get("action_class") != "repository_mutation"
+                    or approval.get("required_level") != "operator"
+                    or set(approval) - {"action_class", "required_level", "note"}):
+                return False
+            allowed.add("approval")
+            # A missing explicit key must still resolve to exactly this
+            # repository via Bureau's registry in _authority before pickup.
+            if "grabowski_resources" not in cfg:
+                cfg = dict(cfg, grabowski_resources=["repo:"+str(self.root)])
+        elif self.policy != "autonomous":
+            return False
         return (spec["claims"] == [dict(resource="repo."+self.repo, mode="write", isolation="worktree")]
                 and set(spec["required_capabilities"]) <= set(CAPS)
-                and cfg["mode"] == "interactive-agent" and cfg["policy"] == "autonomous"
+                and cfg["mode"] == "interactive-agent" and cfg["policy"] == self.policy
                 and cfg.get("preferred_host", "heim-pc") == "heim-pc"
                 and cfg.get("working_repository") == str(self.root)
                 and cfg.get("grabowski_resources") == ["repo:"+str(self.root)]
-                and not (set(cfg) - {"mode", "policy", "preferred_host", "working_repository",
-                                     "grabowski_resources"}))
+                and not (set(cfg) - allowed))
 
 
 def _expected(grant, obs):
@@ -125,11 +146,17 @@ def _select(native, scope):
         raise ValueError("reconcile existing delegated assignment")
     options = {g.task: g for g in scope.grants}
     # Preserve Bureau ordering. Local advisory PR scope alone is insufficient.
-    rows = native.operational_frontier(scope.repo, CAPS)
-    for row in rows:
+    reviewed = scope.policy == "review-before-effect"
+    kwargs = {"review_tasks": set(options)} if reviewed else {}
+    for row in native.operational_frontier(scope.repo, CAPS, **kwargs):
         grant = options.get(row["task_id"])
-        if (grant is None or row["eligible"] is not True or row["effective_state"] != "ready"
-                or row["claim_reasons"] or row["claim_resources"] != ["repo."+scope.repo]):
+        if (grant is None or row["effective_state"] != "ready"
+                or row["claim_resources"] != ["repo."+scope.repo]):
+            continue
+        if reviewed:
+            if row.get("claim_eligible_with_approval") is not True:
+                continue
+        elif row["eligible"] is not True or row["claim_reasons"]:
             continue
         obs = native.observe(grant.task)
         if obs.active_run_id:
@@ -460,6 +487,15 @@ def cycle(native, scope):
             choice = _admission(scope.root, False, len(scope.files))
             if not choice or not c._confirm_codex(choice):
                 return dict(action="WAIT", reason="no included agent available")
+            if scope.policy == "review-before-effect":
+                # Never consume a writer slot without an admitted independent
+                # contrast. _stage revalidates the live account at submission.
+                try:
+                    contrast = _admission(scope.root, True, len(scope.files))
+                except (KeyError, ValueError):
+                    contrast = None
+                if not contrast:
+                    return dict(action="WAIT", reason="no included independent contrast")
             req = _request(scope, grant, native.observe(grant.task), base, choice)
             native.verify()
             # Grabowski commits the intent through Bureau, which excludes

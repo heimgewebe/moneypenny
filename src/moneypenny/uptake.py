@@ -206,21 +206,23 @@ def _service_grant():
     return fields
 
 
-def uptake(work: OpenAIWork):
-    """Use the existing claim. Never refresh an idle owner's heartbeat."""
+def uptake(work: OpenAIWork | None = None):
+    """Use the unit grant without requiring a historical checkout or run."""
     _require_operator_release()
     grant = _service_grant()
     if grant is not None:
         from .interactive import Scope, cycle as interactive_cycle
         if isinstance(grant, Scope):
             from .native import Native
-            if any(g.task == work.task for g in grant.grants):
+            if work is not None and any(g.task == work.task for g in grant.grants):
                 raise ValueError("cannot repurpose the interactive delegation")
             return interactive_cycle(Native(), grant)
         from .native import cycle
-        if grant[0] == work.task:
+        if work is not None and grant[0] == work.task:
             raise ValueError("cannot repurpose the interactive delegation")
         return cycle(*grant)
+    if work is None:
+        return {"action": "WAIT", "reason": "no operator delegation"}
     try:
         return _interactive(work)
     except AssignmentChanged as exc:
