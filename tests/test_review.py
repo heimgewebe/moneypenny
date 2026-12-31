@@ -194,6 +194,10 @@ class ReviewTest(unittest.TestCase):
             router.coding_agent_pre_dispatch_admission.return_value = {"admitted": False}
             with self.assertRaisesRegex(ValueError, "native review admission denied"):
                 review.first_review(self.target, author="openai")
+            args, kwargs = router.coding_agent_pre_dispatch_admission.call_args
+            self.assertEqual(args[0][0], "reviewer")
+            self.assertEqual(args[0][args[0].index("--") + 1:-1], prefix)
+            self.assertIs(kwargs["decision_review_binding"], decision.resolve_registration_binding.return_value)
             send.assert_not_called()
 
     def test_local_claude_review_with_expired_or_missing_measurement(self):
