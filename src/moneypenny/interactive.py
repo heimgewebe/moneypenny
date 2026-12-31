@@ -198,17 +198,15 @@ def _generation(native, scope, grant, bound):
             or obs.spec_revision != grant.revision or obs.spec_sha256 != grant.digest):
         raise ValueError("task changed after pickup")
     native.workspace(run)
-    if _source(native, scope) != head:
-        raise ValueError("repository identity or workspace baseline changed")
+    # The committed workspace, not a later origin/main, owns this baseline.
+    if not _origin(native, scope):
+        raise ValueError("repository identity changed")
     return snapshot
 
 
 def _admission(path, independent, count):
     if not independent:
-        contract = c._planner(path)
-        if contract:
-            c._planner_contract(contract)
-        return contract
+        return c._planner_choice(path)
     import grabowski_coding_agent_router as router
 
     catalog = router.grabowski_coding_agent_catalog()
@@ -245,7 +243,7 @@ def _contract(contract, independent):
         raise ValueError("unapproved contrast route")
 
 
-def _stage(native, scope, grant, bound, previous=None, *, successor=False):
+def _stage(native, scope, grant, bound, previous=None, *, successor=False, initial=None):
     import grabowski_agent_competition as agent
 
     st, spec, path, head = bound
@@ -267,18 +265,25 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False):
         agent._competition_dir(identifier).lstat()
     except FileNotFoundError:
         # Only the native create-only start can consume this identity.
-        selected = _admission(path, independent, len(scope.files))
+        if initial is not None:
+            base, selected = initial
+            if independent or base != head:
+                raise ValueError("different pickup baseline")
+        else:
+            selected = _admission(path, independent, len(scope.files))
         if not selected:
             return dict(result, action="WAIT", reason="no eligible subscription")
         # Account identity participates in the final comparison only.
         # The frozen route contract and exported prompt stay unchanged.
-        contract = selected[0] if independent else selected
+        contract, _ = selected
         # Reuse the native provider slot across services and concurrent wakes.
         # A lost start reply retains it until its bounded expiry. The durable
         # competition, not the capacity lease, owns replay protection.
         def preflight():
             if _admission(path, independent, len(scope.files)) != selected:
                 raise ValueError("provider admission changed")
+            if not independent and not c._confirm_codex(selected):
+                raise ValueError("unverified Codex account")
             if agent.operator._redact(prompt) != prompt or agent.operator._redact(context) != context:
                 raise ValueError("non-exportable assignment")
             try:
@@ -395,8 +400,6 @@ def cycle(native, scope):
                 return dict(action="WAIT", reason="operator or coordination release unavailable")
             spec = native.spec(grant, historical=False)
             _authority(native, scope, spec)
-            if not _admission(scope.root, False, len(scope.files)):
-                return dict(action="WAIT", reason="no included agent available")
             # Verify committed context before consuming a claim. Agent
             # registration repeats this for the actual checkout baseline.
             base = _source(native, scope)
@@ -404,6 +407,9 @@ def cycle(native, scope):
                 return dict(action="WAIT", reason="unsupported origin or stale local main")
             agent._context(scope.root, base, list(scope.files), list(scope.files), [])
             req = _request(scope, grant, native.observe(grant.task))
+            choice = _admission(scope.root, False, len(scope.files))
+            if not choice:
+                return dict(action="WAIT", reason="no included agent available")
             native.verify()
             # Grabowski commits the intent through Bureau, which excludes
             # any other active run for WORKER in the same write transaction,
@@ -413,6 +419,8 @@ def cycle(native, scope):
                     or answer.get("task_id") != grant.task or not answer.get("run_id")):
                 return dict(action="RECONCILE", task=grant.task)
             rid = answer["run_id"]
+            return _stage(native, scope, grant, _binding(native, scope, grant, rid),
+                          initial=(base, choice))
         return _stage(native, scope, grant, _binding(native, scope, grant, rid))
     except Exception as exc:
         # A lost reply can hide a committed pickup or invocation. Re-enter

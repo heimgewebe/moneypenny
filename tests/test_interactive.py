@@ -175,17 +175,53 @@ class Interaction(unittest.TestCase):
                  self.spec, Path("/repo"), "d"*40)
         with patch.dict(sys.modules, grabowski_agent_competition=agent), \
                 patch.object(i, "_binding", return_value=bound), patch.object(i, "_generation"), \
-                patch.object(i, "_admission", return_value={"route_id":"approved", "quota_pools":["openai-agentic"]}) as admit, \
+                patch.object(i, "_admission", return_value=({"route_id":"approved", "quota_pools":["openai-agentic"]}, "account")) as admit, \
                 patch.object(i.review, "_reserved_review", side_effect=lambda p,r,f,s,wait: (f(),s())), \
                 patch.object(i.c, "_admission_summary", create=True, return_value="verified"), \
                 patch.object(i.c, "_refused", create=True, return_value=False):
-            with self.assertRaises(TimeoutError):
-                i._stage(self.n, self.scope, self.g, bound)
+            with patch.object(i.c, "_confirm_codex", return_value=True) as confirm:
+                with self.assertRaises(TimeoutError):
+                    i._stage(self.n, self.scope, self.g, bound,
+                             initial=(bound[3], admit.return_value))
+                confirm.assert_called_once_with(admit.return_value)
             for _ in range(2):
                 result = i._stage(self.n, self.scope, self.g, bound)
                 self.assertEqual(result["action"], "RECONCILE")
             agent.grabowski_agent_competition_start.assert_called_once()
-            self.assertEqual(admit.call_count, 2)
+            self.assertEqual(admit.call_count, 1)
+
+    def test_frozen_workspace_survives_main_advancing(self):
+        import time
+
+        path = Path("/workspace")
+        root = str(self.scope.root)
+        snapshot = dict(owner_id="bureau-run:r", resource_key="repo:"+root,
+                        expires_at_unix=int(time.time())+3600)
+        run = dict(run_id="r", workspace_path=str(path), state="assigned", reservations=["held"])
+        lease = dict(status="active-bound", binding=dict(owner_id="bureau-run:r",
+                     resource_keys=["repo:"+root], task_id=self.g.task, lease_snapshots=[snapshot]))
+        state = dict(coordination=dict(status="coordinated", blocking=False, run=run, lease=lease),
+                     execution_binding=dict(actively_bound=True, external_binding=dict(present=False)))
+        self.n.observe.return_value = Observation(**dict(vars(self.obs), active_run_id="r"))
+        bound = (state, self.spec, path, "d"*40)
+        with patch.object(i, "_source", return_value="e"*40) as lookup, patch.object(
+                i, "_origin", return_value="git@github.com:heimgewebe/example.git"):
+            self.assertEqual(i._generation(self.n, self.scope, self.g, bound), snapshot)
+            self.n.workspace.assert_called_once_with(run)
+            lookup.assert_not_called()
+
+    def test_changed_admission_or_crossed_pickup_cannot_start(self):
+        live = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
+                self.spec, Path("/repo"), "d"*40)
+        contract = dict(route_id="approved", quota_pools=["openai-agentic"])
+        self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        with patch.object(i, "_admission", return_value=(contract, "new")), patch.object(
+                i.review, "_reserved_review", side_effect=lambda p,r,f,s,wait: (f(),s())):
+            for head, message in (("e"*40, "different pickup baseline"),
+                                  ("d"*40, "provider admission changed")):
+                with self.assertRaisesRegex(ValueError, message):
+                    i._stage(self.n, self.scope, self.g, live, initial=(head, (contract, "old")))
+        self.agent.grabowski_agent_competition_start.assert_not_called()
 
     def test_receipt_bound_independent_followup(self):
         agent = Mock()

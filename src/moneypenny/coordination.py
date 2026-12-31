@@ -79,7 +79,7 @@ def _planner_contract(contract):
     return prefix
 
 
-def _planner(path):
+def _planner_choice(path):
     import grabowski_coding_agent_router as router
 
     catalog = router.grabowski_coding_agent_catalog()
@@ -103,23 +103,32 @@ def _planner(path):
             config = tomllib.loads(settings.read_text())
             if config.get("model_provider", "openai") != "openai" or config.get("profile"):
                 raise ValueError("unverified provider configuration")
-        from grabowski_codex_preflight import _check_protocol, CodexPreflightDenied
-        try:
-            live = _check_protocol(
-                ["/run/current-system/sw/bin/env", "-i", "HOME=" + os.environ["HOME"],
-                 "PATH=" + os.environ["PATH"], "codex", "app-server"],
-                model=None, effort=None)
-        except CodexPreflightDenied:
-            return None
-        if not _same_account(live, catalog["review_model_inventory"]["codex"], model):
-            return None
         command = prefix + ["exec", "--sandbox", "read-only", "--ephemeral",
                             "--skip-git-repo-check", "--color", "never", "-"]
         check = router.coding_agent_pre_dispatch_admission(command, cwd=str(path))
         if (check["admitted"] is True and check["matched_route_ids"] == [route]
                 and check["catalog_sha256"] == digest):
-            return contract
+            return contract, catalog["review_model_inventory"]["codex"]["account_binding_sha256"]
     return None
+
+
+def _confirm_codex(choice):
+    from grabowski_codex_preflight import _check_protocol, CodexPreflightDenied
+
+    contract, account = choice
+    try:
+        live = _check_protocol(
+            ["/run/current-system/sw/bin/env", "-i", "HOME=" + os.environ["HOME"],
+             "PATH=" + os.environ["PATH"], "codex", "app-server"],
+            model=None, effort=None)
+    except CodexPreflightDenied:
+        return False
+    return _same_account(live, {"account_binding_sha256": account}, contract["model"])
+
+
+def _planner(path):
+    choice = _planner_choice(path)
+    return choice[0] if choice and _confirm_codex(choice) else None
 
 
 def _decision(status, revision, path, identifier, manifest, admission=None, *, successor=False):

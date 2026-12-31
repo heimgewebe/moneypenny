@@ -298,7 +298,10 @@ class Native:
 
         response = dispatcher.dispatch_run(
             rid, worker_id=WORKER, expected_envelope_sha256=run["envelope_sha256"],
-            approval=auth, validate_prepared=validate, verify_receipt=receipt, recover_unstarted=True)
+            approval=auth, validate_prepared=validate, verify_receipt=receipt,
+            # A lost response permits only receipt lookup. No new send
+            # without a native proof of non-registration.
+            recover_unstarted=run["external_state"] in (None, "dispatching"))
         return response["dispatch"]["external_id"]
 
     def check_receipt(self, external, handoff):

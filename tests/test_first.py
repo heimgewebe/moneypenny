@@ -331,6 +331,21 @@ class FirstPickup(TestCase):
         native._store.mark_dispatch_uncertain.assert_not_called()
         native.adapter.dispatch.assert_not_called()
 
+    def test_uncertain_send_is_receipt_only(self):
+        native = Native.__new__(Native)
+        native.reg, native.v2, native._runtime = Mock(), Mock(), Mock()
+        native._store, native.adapter, native._effect = Mock(), Mock(), Mock()
+        native.registry, native.db, native.preflight = Mock(), Mock(), Mock()
+        send = native.v2.Dispatcher.return_value.dispatch_run
+        send.side_effect = [RuntimeError("missing receipt"), {"dispatch": {"external_id": "original"}}]
+        self.run.update(external_state="dispatch-uncertain", external_system=SYSTEM)
+        with self.assertRaises(RuntimeError):
+            native.dispatch_run(self.run, self.handoff, approval)
+        self.assertEqual(native.dispatch_run(self.run, self.handoff, approval), "original")
+        for call in send.call_args_list:
+            self.assertIs(call.kwargs["recover_unstarted"], False)
+        native.preflight.assert_not_called()
+
     def test_bad_observation_without_run(self):
         self.n.observe.return_value = replace(obs, status="failed")
         self.assertEqual(first(self.n, approval)["reason"], "observation unavailable")
