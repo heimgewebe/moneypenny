@@ -224,27 +224,53 @@ def _plan(revision, path, validate, generation, *, successor=False):
     try:
         directory.lstat()
     except FileNotFoundError:
-        admission = _planner(path)
-        if admission is None:
-            return {"action": "WAIT", "reason": "planner unavailable"}
         raw = subprocess.run(
-            ["/run/current-system/sw/bin/git", "diff", "--no-renames", "--raw", "--abbrev=40", "-z",
+            ["/run/current-system/sw/bin/git", "--no-replace-objects", "diff", "--no-renames",
+             "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--raw", "--numstat", "--abbrev=40", "-z",
              revision.base, revision.head, "--"], cwd=path, check=True,
             timeout=10, capture_output=True).stdout
         # Inspect both sides with rename detection disabled. Never silently
         # drop a deletion, symlink, submodule or type change from context.
         fields = raw.removesuffix(b"\0").split(b"\0")
-        paths = fields[1::2]
-        if (not raw.endswith(b"\0") or len(fields) % 2 or not 1 <= len(paths) <= 20
-                or len(paths) != validate() or not all(re.fullmatch(
+        count = validate()
+        paths, stats = fields[1:2*count:2], fields[2*count:]
+        if (not raw.endswith(b"\0") or not 1 <= count <= 20
+                or len(fields) != 3*count or len(set(paths)) != count or not all(re.fullmatch(
                     rb":(?:000000|100644) 100644 [a-f0-9]{40} [a-f0-9]{40} [AM]", meta)
-                    for meta in fields[::2]) or not all(re.fullmatch(
+                    for meta in fields[:2*count:2]) or not all(re.fullmatch(
                     rb"(src/moneypenny|tests)/[a-zA-Z0-9_]+\.py", p) for p in paths)):
             return {"action": "operator_scope_required", "reason": "use guarded first_review separately"}
+        additions = deletions = 0
+        for name, row in zip(paths, stats):
+            cols = row.split(b"\t")
+            if (len(cols) != 3 or cols[2] != name
+                    or not all(re.fullmatch(rb"[0-9]{1,10}", v) for v in cols[:2])):
+                return {"action": "operator_scope_required", "reason": "incomplete text diff"}
+            additions += int(cols[0])
+            deletions += int(cols[1])
         paths = [p.decode("ascii") for p in paths]
+        if "src/moneypenny/review.py" not in paths and len(paths) == 20:
+            return {"action": "operator_scope_required", "reason": "review context exceeds file limit"}
+        from pr_review_gate import classify_complexity
+
+        risk = classify_complexity(dict(changedFiles=count, additions=additions, deletions=deletions,
+                                        files=[{"path": p} for p in paths]), None, repo_name=revision.repo)
+        tier = risk["review_tier"]
+        if tier not in ("very_small", "standard", "important_repo", "high_critical"):
+            return {"action": "operator_scope_required", "reason": "unknown review tier"}
+        # Even a one-line change to the coordinator can affect authority or recovery.
+        if (tier in ("high_critical", "important_repo") or risk["independent_review_required"]
+                or any(p.startswith("src/moneypenny/") for p in paths)):
+            return {"action": "REVIEW", "review_tier": tier}
+        if (tier == "very_small" and deletions == 0 and additions > 0
+                and all(p.startswith("tests/test_") for p in paths)
+                and all(meta.endswith(b" A") for meta in fields[:2*count:2])):
+            # This is a handoff, never a pass or an assertion that tests ran.
+            return {"action": "self_review_required", "review_tier": tier}
+        admission = _planner(path)
+        if admission is None:
+            return {"action": "WAIT", "reason": "planner unavailable"}
         if "src/moneypenny/review.py" not in paths:
-            if len(paths) == 20:
-                return {"action": "operator_scope_required", "reason": "review context exceeds file limit"}
             paths.append("src/moneypenny/review.py")
         validate()
         # The native task reserves its timeout plus 180s. Existing receipts
@@ -312,6 +338,20 @@ def _plan(revision, path, validate, generation, *, successor=False):
         time.sleep(8)
 
 
+def _verified_role(item):
+    unit = item.get("unit")
+    receipt = item.get("review_role_receipt_sha256")
+    slot = item.get("slot")
+    result = item.get("result_sha256")
+    return (item.get("terminal") is True and isinstance(slot, str) and slot
+            and isinstance(result, str) and re.fullmatch("[a-f0-9]{64}", result)
+            and item.get("review_role_verified") is True and item.get("review_route_verified") is True
+            and item.get("independence_verified") is True and item.get("diff_identity_deferred") is False
+            and type(item.get("material_findings")) is int
+            and isinstance(unit, str) and re.fullmatch("grabowski-job-[a-f0-9]{12}", unit)
+            and isinstance(receipt, str) and re.fullmatch("[a-f0-9]{64}", receipt))
+
+
 def _review_state(scan):
     if (not isinstance(scan, dict) or type(scan.get("errors")) is not list
             or type(scan.get("attempts")) is not list
@@ -328,17 +368,10 @@ def _review_state(scan):
     if scan["attempt_count"] != 1:
         return "reconcile"
     item = scan["attempts"][0]
-    unit = item.get("unit")
-    receipt = item.get("review_role_receipt_sha256")
-    slot = item.get("slot")
-    if not (item.get("terminal") is True and item.get("terminal_status") == "succeeded"
-            and (slot, item.get("review_provider_family")) in (("claude", "anthropic"), ("grok", "xai"))
-            and item.get("review_role_verified") is True and item.get("review_route_verified") is True
-            and item.get("independence_verified") is True and item.get("diff_identity_deferred") is False
-            and type(item.get("material_findings")) is int
-            and isinstance(unit, str) and re.fullmatch("grabowski-job-[a-f0-9]{12}", unit)
-            and isinstance(receipt, str) and re.fullmatch("[a-f0-9]{64}", receipt)):
+    if (not _verified_role(item) or item.get("terminal_status") != "succeeded"
+            or (item["slot"], item.get("review_provider_family")) not in (("claude", "anthropic"), ("grok", "xai"))):
         return "reconcile"
+    unit, slot = item["unit"], item["slot"]
     if (scan.get("status") == "settled" and not scan["errors"]
             and item.get("classification") == "pass" and item.get("verdict") == "PASS_THIS_REVISION"
             and item["material_findings"] == 0):
@@ -350,6 +383,24 @@ def _review_state(scan):
                                   f"decision_review_named_provider_slot_without_independent_pass:{slot}"]):
         return "rework"
     return "reconcile"
+
+
+def _finding_refs(scan):
+    """Point to existing evidence only. A blocked scan stays blocked."""
+    if (not isinstance(scan, dict) or scan.get("status") != "blocked"
+            or type(scan.get("attempts")) is not list or type(scan.get("errors")) is not list
+            or "decision_review_external_role_receipt_changed" in scan["errors"]
+            or type(scan.get("attempt_count")) is not int or scan["attempt_count"] != len(scan["attempts"])):
+        return []
+    refs = []
+    for item in scan["attempts"]:
+        if (isinstance(item, dict) and _verified_role(item)
+                and item.get("classification") == "material_reject"
+                and item.get("verdict") == "REJECT_THIS_REVISION" and item["material_findings"] > 0
+                and f"decision_review_material_reject:{item['slot']}:{item['unit']}" in scan["errors"]):
+            refs.append({k: item[k] for k in (
+                "unit", "review_role_receipt_sha256", "result_sha256", "material_findings")})
+    return refs
 
 
 def _patch(path, revision):
@@ -408,6 +459,9 @@ def coordinate(revision: Revision):
     validate()
     state = _review_state(scan)
     attempts = scan.get("attempts") if isinstance(scan, dict) else None
+    refs = _finding_refs(scan)
+    if refs:
+        result.update(repo=revision.repo, pr=revision.pr, base=revision.base, finding_refs=refs)
     return dict(result, action="reconcile" if state == "new" else state,
                 units=[x["unit"] for x in attempts if isinstance(x, dict) and x.get("unit")]
                 if isinstance(attempts, list) else [])

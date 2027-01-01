@@ -8,7 +8,9 @@ from moneypenny import coordination as c
 
 
 def change(path, status=b"M", mode=b"100644"):
-    return b":100644 " + mode + b" " + b"a" * 40 + b" " + b"b" * 40 + b" " + status + b"\0" + path + b"\0"
+    before = b":000000 " + b"100644 " + b"0"*40 if status == b"A" else b":100644 " + mode + b" " + b"a"*40
+    return (before + b" " + b"b" * 40 + b" " + status
+            + b"\0" + path + b"\0" + b"41\t0\t" + path + b"\0")
 
 
 def target():
@@ -24,11 +26,116 @@ def settled():
     item = dict(unit="grabowski-job-123456abcdef", slot="claude", terminal=True, terminal_status="succeeded",
                 review_role_verified=True, review_route_verified=True, diff_identity_deferred=False,
                 review_role_receipt_sha256="b" * 64, classification="pass", verdict="PASS_THIS_REVISION",
-                independence_verified=True, review_provider_family="anthropic", material_findings=0)
+                result_sha256="d"*64, independence_verified=True, review_provider_family="anthropic", material_findings=0)
     return dict(status="settled", skipped_prelaunch_stub_count=0, attempt_count=1, attempts=[item], errors=[])
 
 
+def changes(*rows):
+    parts = [row[:-1].split(b"\0") for row in rows]
+    return b"\0".join([x for meta, name, stat in parts for x in (meta, name)]
+                       + [stat for meta, name, stat in parts]) + b"\0"
+
+
 class Coordination(unittest.TestCase):
+    def setUp(self):
+        # The installed operator supplies policy. Standalone CI has no operator.
+        self.gate = Mock()
+        self.gate.classify_complexity.return_value = dict(review_tier="standard", independent_review_required=False)
+        module = patch.dict(sys.modules, pr_review_gate=self.gate)
+        module.start()
+        self.addCleanup(module.stop)
+
+    def test_native_tier_avoids_redundant_planning(self):
+        agent = Mock()
+        agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        with patch.dict(sys.modules, grabowski_agent_competition=agent), \
+                patch.object(c, "_planner") as planner, patch.object(c.subprocess, "run") as git:
+            for tier, name, status, expected in (
+                    ("very_small", b"tests/test_more.py", b"A", "self_review_required"),
+                    ("high_critical", b"tests/test_auth.py", b"A", "REVIEW"),
+                    ("very_small", b"src/moneypenny/review.py", b"M", "REVIEW"),
+                    ("important_repo", b"tests/test_more.py", b"A", "REVIEW"),
+                    ("standard", b"src/moneypenny/interactive.py", b"M", "REVIEW"),
+                    ("future", b"src/moneypenny/core.py", b"M", "operator_scope_required")):
+                self.gate.classify_complexity.return_value["review_tier"] = tier
+                git.return_value.stdout = change(name, status).replace(b"41\t", b"12\t")
+                answer = c._plan(target(), Path.cwd(), Mock(return_value=1), [])
+                self.assertEqual(answer["action"], expected)
+                self.gate.classify_complexity.assert_called_with(
+                    dict(changedFiles=1, additions=12, deletions=0, files=[dict(path=name.decode())]),
+                    None, repo_name=target().repo)
+            self.gate.classify_complexity.reset_mock()
+            for row in (b"-\t-\ttests/x.py", b"1\t1\ttests/other.py", b""):
+                git.return_value.stdout = change(b"tests/x.py").replace(b"41\t0\ttests/x.py", row)
+                self.assertEqual(c._plan(target(), Path.cwd(), Mock(return_value=1), [])["action"],
+                                 "operator_scope_required")
+            self.gate.classify_complexity.assert_not_called()
+            planner.assert_not_called()
+            agent.grabowski_agent_competition_start.assert_not_called()
+
+    def test_blocked_scan_keeps_only_bound_findings(self):
+        s = settled()
+        item = s["attempts"][0]
+        item.update(classification="material_reject", verdict="REJECT_THIS_REVISION",
+                    material_findings=2, result_sha256="d"*64)
+        failed = dict(item, unit="grabowski-job-000000000000", terminal_status="failed",
+                      classification="infrastructure_error", verdict=None, material_findings=None)
+        s.update(status="blocked", attempt_count=2, attempts=[failed, item],
+                 errors=["decision_review_infrastructure_not_superseded:claude:" + failed["unit"],
+                         "decision_review_material_reject:claude:" + item["unit"],
+                         "decision_review_named_provider_slot_without_independent_pass:claude"])
+        self.assertEqual(c._review_state(s), "reconcile")
+        refs = c._finding_refs(s)
+        self.assertEqual(refs, [dict(unit=item["unit"], material_findings=2, result_sha256="d"*64,
+                                     review_role_receipt_sha256="b"*64)])
+        self.assertFalse(c._finding_refs(dict(s, errors=[])))
+        self.assertFalse(c._finding_refs(dict(s, attempts=[failed], attempt_count=1)))
+        for delta in (dict(independence_verified=False), dict(review_role_verified=False),
+                      dict(review_role_receipt_sha256=None), dict(diff_identity_deferred=True),
+                      dict(result_sha256="x"), dict(material_findings=True),
+                      dict(classification="refuted_material_reject")):
+            with patch.dict(item, delta):
+                self.assertFalse(c._finding_refs(s))
+
+    def test_verified_finding_survives_failed_job_and_custom_slot_without_deciding(self):
+        s = settled()
+        item = s["attempts"][0]
+        item.update(classification="material_reject", verdict="REJECT_THIS_REVISION", material_findings=1)
+        for slot, family, status in (("claude", "anthropic", "failed"),
+                                     ("independent-codex-sol-release", "openai", "succeeded")):
+            item.update(slot=slot, review_provider_family=family, terminal_status=status)
+            s.update(status="blocked", errors=[f"decision_review_material_reject:{slot}:{item['unit']}",
+                     f"decision_review_named_provider_slot_without_independent_pass:{slot}"])
+            self.assertEqual(c._review_state(s), "reconcile")
+            self.assertEqual(c._finding_refs(s)[0]["unit"], item["unit"])
+            s["errors"].append("decision_review_external_role_receipt_changed")
+            self.assertFalse(c._finding_refs(s))
+
+    def test_stale_native_scan_never_allows_launch_or_acceptance(self):
+        from moneypenny import review
+        import hashlib
+        import json
+        native = Mock()
+        digest = lambda v: hashlib.sha256(json.dumps(v, sort_keys=True).encode()).hexdigest()
+        native.sha256_json.side_effect = digest
+        r = target()
+        diff = "4"*64
+        binding = dict(schema_version=1, kind="grabowski_decision_bound_review",
+                       repo=r.repo, pr=r.pr, head_sha=r.head, base_sha=r.base, diff_sha256=diff)
+        with patch.dict(sys.modules, grabowski_decision_reviews=native), patch.object(review, "_require_operator_release"):
+            for scan in (fresh(), settled()):
+                scan.update(kind="grabowski_decision_review_reconciliation", schema_version=1,
+                            binding=binding, binding_sha256=digest(binding), accepted_diff_sha256s=[diff],
+                            accepted_diff_sha256s_sha256=digest([diff]), attempts_sha256=digest(scan["attempts"]))
+                native.reconcile_for_captain.return_value = scan
+                self.assertIs(review.observe(r, diff), scan)
+                for other in (replace(r, head="5"*40), replace(r, base="6"*40), replace(r, pr=10)):
+                    self.assertEqual(c._review_state(review.observe(other, diff)), "reconcile")
+                self.assertEqual(c._review_state(review.observe(r, "9"*64)), "reconcile")
+                for key in ("attempts_sha256", "binding_sha256", "accepted_diff_sha256s", "accepted_diff_sha256s_sha256"):
+                    with patch.dict(scan, {key: None}):
+                        self.assertEqual(c._review_state(review.observe(r, diff)), "reconcile")
+
     def test_mismatched_account_or_model_is_not_admitted(self):
         inv = dict(account_binding_sha256="a" * 64)
         live = dict(inv, models={"m": ["high"]}, remote_usage_authenticated=True, no_thread_request_sent=True)
@@ -285,10 +392,10 @@ class Coordination(unittest.TestCase):
         native._competition_dir.return_value.lstat.side_effect = FileNotFoundError
         with patch.dict(sys.modules, grabowski_agent_competition=native), \
                 patch.object(c, "_planner", return_value="codex"), patch.object(c.subprocess, "run") as git:
-            rename = change(b"docs/a.md", b"D", b"000000") + change(b"tests/x.py", b"A")
+            rename = changes(change(b"docs/a.md", b"D", b"000000"), change(b"tests/x.py", b"A"))
             for names, count in [(change(b"docs/a.md"), 1), (b"", 1), (change(b"tests/x.py"), 2),
                                  (rename, 1), (rename, 2),
-                                 (b"".join(change(f"tests/f{i}.py".encode()) for i in range(20)), 20), (change(b"tests/x.py", mode=b"120000"), 1)]:
+                                 (changes(*(change(f"tests/f{i}.py".encode()) for i in range(20))), 20), (change(b"tests/x.py", mode=b"120000"), 1)]:
                 git.return_value.stdout = names
                 result = c._plan(target(), Path.cwd(), Mock(return_value=count), [])
                 self.assertEqual(result["action"], "operator_scope_required")
