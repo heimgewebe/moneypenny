@@ -516,7 +516,12 @@ def _delivery_binding(native, scope, grant, bound, *, prior_envelope=None):
             # The predecessor is evidence, not an executing worker. Inspect
             # even a second expiry without creating a lease or a heartbeat.
             generation = p._lease_snapshot(current)
-            if (co["blocking"] is not False or generation["resource_key"] != key
+            # Bureau blocks every active-binding-drift. Only the exact expired
+            # generation below may be reported, never admitted for execution.
+            details = lease.get("error", {}).get("details", {})
+            if (co["blocking"] is not expired or generation["resource_key"] != key
+                    or (expired and (details.get("resource_key") != key
+                                     or details.get("expires_at_unix") != generation["expires_at_unix"]))
                     or type(generation["expires_at_unix"]) is not int
                     or expired != (generation["expires_at_unix"] <= time.time())
                     or (rebound and [generation] != lease["binding"]["lease_snapshots"])):

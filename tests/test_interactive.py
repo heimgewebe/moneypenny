@@ -361,8 +361,9 @@ class Interaction(unittest.TestCase):
         expired, live = dict(before, expires_at_unix=2), dict(before, expires_at_unix=int(i.time.time())+120)
         st.update(coordination_sha256="7"*64, execution_binding=dict(
             actively_bound=True, external_binding=dict(present=False)))
-        co.update(status="coordinated", blocking=False, stored_lease_binding=dict(lease_snapshots=[before]),
-                  lease=dict(status="active-binding-drift", error=dict(code="lease-expired")))
+        co.update(status="coordinated", blocking=True, stored_lease_binding=dict(lease_snapshots=[before]),
+                  lease=dict(status="active-binding-drift", error=dict(
+                      code="lease-expired", details=dict(resource_key=key, expires_at_unix=2))))
         co["run"]["reservations"] = ["held"]
         intent["run_id"] = old["run_id"] = rid
         request["expected_claim"] = i._request(scope, self.g, self.obs, "c"*40, self.choice)["expected_claim"]
@@ -406,6 +407,7 @@ class Interaction(unittest.TestCase):
         bound, predecessor = i._binding(self.n, scope, self.g, rid, prior_only=True)
         self.assertEqual(predecessor, prior)
         fresh = deepcopy(st)
+        fresh["coordination"]["blocking"] = False
         fresh["coordination"]["lease"] = dict(status="active-bound", binding=dict(
             owner_id=owner, resource_keys=[key], task_id=self.g.task, lease_snapshots=[live]))
         projection = dict(status="valid-bound-activity")
@@ -423,6 +425,15 @@ class Interaction(unittest.TestCase):
 
             self.assertEqual(deliver(bound), "expired")
             self.assertEqual(deliver(bound), "expired")
+            with patch.dict(co, blocking=False):
+                with self.assertRaisesRegex(ValueError, "drift"):
+                    deliver(bound)
+            with patch.dict(co["lease"]["error"]["details"], expires_at_unix=3):
+                with self.assertRaisesRegex(ValueError, "drift"):
+                    deliver(bound)
+            with patch.dict(co["lease"]["error"]["details"], resource_key="repo:other"):
+                with self.assertRaisesRegex(ValueError, "drift"):
+                    deliver(bound)
             for wrong in (None, dict(expired, owner_id="other"), dict(expired, expires_at_unix=3),
                           dict(expired, resource_key="repo:other")):
                 api.resources.inspect_resource.return_value = wrong
