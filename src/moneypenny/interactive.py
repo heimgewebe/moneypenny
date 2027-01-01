@@ -133,7 +133,11 @@ def _exportable(spec):
     return len(prompt.encode("utf-8")) <= 16_000 and agent.operator._redact(prompt) == prompt
 
 
-def _select(native, scope):
+def _select(native, scope, *, blocked=None):
+    def reject(code):
+        if blocked is not None:
+            blocked[code] = blocked.get(code, 0) + 1
+
     # A prior assignment takes precedence even if absent from the frontier.
     with native.reader.connect() as db:
         active = [r for r in native.reader.active_runs(db) if r["worker_id"] == WORKER]
@@ -150,24 +154,32 @@ def _select(native, scope):
     kwargs = {"review_tasks": set(options)} if reviewed else {}
     for row in native.operational_frontier(scope.repo, CAPS, **kwargs):
         grant = options.get(row["task_id"])
-        if (grant is None or row["effective_state"] != "ready"
-                or row["claim_resources"] != ["repo."+scope.repo]):
+        if grant is None:
+            continue
+        if row["effective_state"] != "ready" or row["claim_resources"] != ["repo."+scope.repo]:
+            reject("state_or_resources")
             continue
         if reviewed:
             if row.get("claim_eligible_with_approval") is not True:
+                reject("bureau_ineligible_with_approval")
                 continue
         elif row["eligible"] is not True or row["claim_reasons"]:
+            reject("bureau_ineligible")
             continue
         obs = native.observe(grant.task)
         if obs.active_run_id:
+            reject("active_run")
             continue
         try:
             _expected(grant, obs)
         except ValueError:
+            reject("attempt_changed" if obs.status == "ok" and type(obs.next_claim_attempt) is int
+                   and obs.next_claim_attempt != grant.attempt else "claim_snapshot_changed")
             continue
         spec = native.spec(grant, historical=False)
         if scope.permits(spec) and _exportable(spec):
             return grant, None
+        reject("scope_or_export")
     return None, None
 
 
@@ -181,6 +193,10 @@ def _approval_pin(scope, grant, source, baseline):
     # Only a well-formed approval and a permanently different *frozen*
     # Bureau baseline prove this assignment could never reach _stage.
     return pin if expected == baseline else None
+
+
+class ChangedEnvelope(ValueError):
+    """A fresh lease grant must never silently become a new provider request."""
 
 
 def _binding(native, scope, grant, rid):
@@ -203,6 +219,10 @@ def _binding(native, scope, grant, rid):
             or approval["reviewer"] != WORKER or approval["reference"] != rid
             or approval["task_id"] != grant.task):
         raise ValueError("foreign interactive assignment")
+    # The envelope digest participates in both competition IDs. Even a
+    # same-scope successor changes it. Do not submit or infer non-start.
+    if "orphan_scope_amendment" in approval or "active_scope_amendment" in approval:
+        raise ChangedEnvelope("prior delivery requires reconciliation")
     spec = native.spec(grant, historical=True)
     typed = native.v2._task_from_authoritative_spec(spec, "", decoded_json=True)
     if (not scope.permits(spec) or typed.sha256 != run["task_sha256"]
@@ -417,6 +437,23 @@ def _delivery_binding(native, scope, grant, bound):
     return bound
 
 
+def _submission(answer, result, request, body, contract):
+    """Report only the native start reply, never infer a start from a status read."""
+    expected = dict(competition_id=result["competition"], request_id=request,
+                    provider=body["provider"], mode=result["stage"], route_id=contract["route_id"])
+    if (any(answer.get(k) != v for k, v in expected.items())
+            or type(answer.get("already_started")) is not bool
+            or type(answer.get("start_reconciled", False)) is not bool
+            or answer.get("automatic_apply") is not False
+            or not re.fullmatch("[0-9a-f]{24}", answer.get("task_id") or "")
+            or not re.fullmatch("[0-9a-f]{64}", answer.get("packet_sha256") or "")):
+        raise ValueError("unbound competition start reply")
+    return dict(expected, run=result["run"], envelope=body["envelope"],
+                source_receipt=body["source_receipt"], task_id=answer["task_id"],
+                packet_sha256=answer["packet_sha256"], already_started=answer["already_started"],
+                start_reconciled=answer.get("start_reconciled", False))
+
+
 def _stage(native, scope, grant, bound, previous=None, *, successor=False, initial=None):
     import grabowski_agent_competition as agent
 
@@ -431,7 +468,7 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
     prompt = _prompt(spec, independent)
     digest = sha256(prompt.encode()).hexdigest()
     identifier = agent._competition_id(provider, mode, digest, request)
-    result = dict(run=rid, task=grant.task, competition=identifier, stage=mode)
+    result = dict(run=rid, task=grant.task, competition=identifier, stage=mode, delivery="readback")
     context = previous["proposal"] if independent else ""
     if len(prompt.encode("utf-8")) > 16_000 or len(context.encode()) > 31500:
         return dict(result, action="WAIT", reason="operator scope required")
@@ -480,12 +517,17 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
             with agent.tasks.resources.require_bureau_competition_lease(
                     snapshot, repo="heimgewebe/"+scope.repo, workspace=path,
                     runtime_seconds=SECONDS+180, keys=keys):
-                agent.grabowski_agent_competition_start(
+                answer = agent.grabowski_agent_competition_start(
                     request_id=request, provider=provider, mode=mode, route_id=contract["route_id"],
                     repository=str(path), expected_head=head, task=prompt,
                     primary_summary=c._admission_summary(contract)+context,
                     allowed_paths=list(scope.files), context_paths=list(scope.files), timeout_seconds=SECONDS,
                     max_budget_usd=0, paid_execution_authorized=False, require_hard_budget=False)
+            # Preserve the native distinction even when a later status read
+            # fails or a completed proposal immediately enters contrast.
+            event = _submission(answer, result, request, body, contract)
+            result["delivery"] = "existing" if event["already_started"] else "submitted"
+            print(json.dumps({"event": "competition_start_reply", **event}), flush=True)
             return dict(action="RECONCILE")
 
         review._reserved_review(tuple(contract["quota_pools"]), rid, preflight, submit, wait=False)
@@ -594,12 +636,14 @@ def _continue(native, scope, grant, rid, initial=None):
 
 
 def cycle(native, scope):
+    blocked = {}
     try:
-        grant, rid = _select(native, scope)
+        grant, rid = _select(native, scope, blocked=blocked)
     except Exception as exc:
         return dict(action="RECONCILE", error=type(exc).__name__)
     if not grant:
-        return dict(action="WAIT", reason="no eligible delegated task")
+        return dict(action="WAIT", reason="no eligible delegated task",
+                    blocked=blocked or {"absent_from_frontier": len(scope.grants)})
     try:
         if not rid:
             import grabowski_agent_competition as agent
@@ -641,6 +685,9 @@ def cycle(native, scope):
             rid = answer["run_id"]
             return _continue(native, scope, grant, rid, initial=(base, choice))
         return _continue(native, scope, grant, rid)
+    except ChangedEnvelope:
+        return dict(action="RECONCILE", task=grant.task, run=rid,
+                    reason="changed envelope; reconcile prior delivery before any submission")
     except Exception as exc:
         # A lost reply can hide a committed pickup or invocation. Re-enter
         # through Bureau on the next wake, never try a different candidate.

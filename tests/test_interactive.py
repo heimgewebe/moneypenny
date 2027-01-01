@@ -169,6 +169,77 @@ class Interaction(unittest.TestCase):
             self.n.pickup.assert_called_once()
             proof.assert_called_once_with(self.choice)
 
+    def test_wait_reports_only_delegated_rejection_categories(self):
+        self.rows[0].update(eligible=False, claim_reasons=["private reason"])
+        self.n.observe.return_value = Observation(**dict(vars(self.obs), task_id="B-1",
+            spec_revision=2, spec_sha256="b"*64, next_claim_attempt=2))
+        wait = i.cycle(self.n, self.scope)
+        self.assertEqual(wait["action"], "WAIT")
+        self.assertEqual(wait["blocked"], {"bureau_ineligible": 1, "attempt_changed": 1})
+        self.assertNotIn("private reason", json.dumps(wait))
+        self.n.pickup.assert_not_called()
+
+    def test_changed_envelope_never_rekeys_a_prior_delivery(self):
+        for key in ("orphan_scope_amendment", "active_scope_amendment"):
+            rid = "example"
+            run = dict(worker_id=i.WORKER, run_id=rid, task_id=self.g.task, attempt=self.g.attempt,
+                       envelope_sha256="d"*64, workspace_path="/repo", workspace_branch="w",
+                       state="assigned", external_system=None, external_id=None, error=None)
+            self.n.reader.active_runs.return_value = [run]
+            self.n.reader.run.return_value = run
+            self.n.binding = {"identity": {"binding_sha256": "b"}}
+            self.n.p.grabowski_bureau_pickup_status.return_value = dict(
+                run_id=rid, journal_available=True, root_binding_source="journal-bound",
+                registry_binding_sha256="b", coordination_root=str(self.n.root),
+                coordination=dict(run=run, claim_intent_sha256="c"))
+            approval = dict(approved=True, level="operator", reviewer=i.WORKER,
+                            reference=rid, task_id=self.g.task, **{key: {}})
+            self.n.v2._claim_bound_envelope.return_value = dict(
+                claim_intent=dict(intent_sha256="c", operator_approval=approval))
+            with patch.object(i, "_stage") as stage:
+                result = i.cycle(self.n, self.scope)
+                self.assertEqual(result["action"], "RECONCILE")
+                self.assertIn("prior delivery", result["reason"])
+                stage.assert_not_called()
+            self.n.p.apply_interactive_assignment.assert_not_called()
+            self.n.pickup.assert_not_called()
+
+    def test_native_start_reply_distinguished_from_readback(self):
+        agent = self.agent
+        agent._competition_id.return_value = "one"
+        agent.tasks.resources.require_bureau_competition_lease.return_value = nullcontext()
+        bound = (dict(run_id="rid", coordination=dict(run=dict(task_sha256="h", envelope_sha256="c"*64))),
+                 self.spec, Path("/repo"), "d"*40, self.pin)
+        status = agent.grabowski_agent_competition_status
+        status.return_value = dict(lifecycle_state="provider_running")
+        def reply(**args):
+            return dict(competition_id="one", request_id=args["request_id"], provider="codex",
+                        mode="competitor", route_id="approved", task_id="a"*24,
+                        packet_sha256="f"*64, automatic_apply=False, already_started=existing)
+        agent.grabowski_agent_competition_start.side_effect = reply
+        with patch.object(i, "_binding", return_value=bound), patch.object(i, "_delivery_binding", return_value=bound), \
+                patch.object(i, "_generation"), patch.object(i, "_admission", return_value=self.choice), \
+                patch.object(i.review, "_reserved_review", side_effect=lambda p,r,f,s,wait: (f(),s())), \
+                patch.object(i.c, "_admission_summary", return_value="verified"), \
+                patch.object(i.c, "_refused", return_value=False), patch("builtins.print") as emit:
+            for existing in (True, False, 0):
+                agent._competition_dir.return_value.lstat.side_effect = [FileNotFoundError(), FileNotFoundError(), None]
+                emit.reset_mock()
+                if type(existing) is not bool:
+                    with self.assertRaises(ValueError):
+                        i._stage(self.n, self.scope, self.g, bound, initial=(bound[3], self.choice))
+                    emit.assert_not_called()
+                    continue
+                result = i._stage(self.n, self.scope, self.g, bound, initial=(bound[3], self.choice))
+                self.assertEqual(result["delivery"], "existing" if existing else "submitted")
+                event = json.loads(emit.call_args.args[0])
+                self.assertIs(event["already_started"], existing)
+                self.assertEqual(event["task_id"], "a"*24)
+                self.assertEqual(event["packet_sha256"], "f"*64)
+                self.assertEqual(event["envelope"], "c"*64)
+                self.assertEqual(i._stage(self.n, self.scope, self.g, bound)["delivery"], "readback")
+                emit.assert_called_once()
+
     def test_response_loss_after_reservation_cannot_resubmit(self):
         agent = Mock()
         agent._competition_id.return_value = "one"
@@ -193,6 +264,7 @@ class Interaction(unittest.TestCase):
             for _ in range(2):
                 result = i._stage(self.n, self.scope, self.g, bound)
                 self.assertEqual(result["action"], "RECONCILE")
+                self.assertEqual(result["delivery"], "readback")
             agent.grabowski_agent_competition_start.assert_called_once()
             self.assertEqual(admit.call_count, 1)
 
