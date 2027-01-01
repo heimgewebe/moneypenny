@@ -204,6 +204,18 @@ class Interaction(unittest.TestCase):
             self.n.p.apply_interactive_assignment.assert_not_called()
             self.n.pickup.assert_not_called()
 
+    def test_no_delivery_report_before_start_or_status(self):
+        bound = (dict(run_id="rid", coordination=dict(run=dict(envelope_sha256="c"*64))),
+                 self.spec, Path("/repo"), "d"*40, self.pin)
+        self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        with patch.object(i, "_admission", return_value=None):
+            for previous in (None, dict(receipt="a"*64, proposal="x"*31501)):
+                result = i._stage(self.n, self.scope, self.g, bound, previous)
+                self.assertEqual(result["action"], "WAIT")
+                self.assertNotIn("delivery", result)
+        self.agent.grabowski_agent_competition_start.assert_not_called()
+        self.agent.grabowski_agent_competition_status.assert_not_called()
+
     def test_native_start_reply_distinguished_from_readback(self):
         agent = self.agent
         agent._competition_id.return_value = "one"
@@ -237,7 +249,7 @@ class Interaction(unittest.TestCase):
                 self.assertEqual(event["task_id"], "a"*24)
                 self.assertEqual(event["packet_sha256"], "f"*64)
                 self.assertEqual(event["envelope"], "c"*64)
-                self.assertEqual(i._stage(self.n, self.scope, self.g, bound)["delivery"], "readback")
+                self.assertEqual(i._stage(self.n, self.scope, self.g, bound)["delivery"], "status_only")
                 emit.assert_called_once()
 
     def test_response_loss_after_reservation_cannot_resubmit(self):
@@ -264,7 +276,7 @@ class Interaction(unittest.TestCase):
             for _ in range(2):
                 result = i._stage(self.n, self.scope, self.g, bound)
                 self.assertEqual(result["action"], "RECONCILE")
-                self.assertEqual(result["delivery"], "readback")
+                self.assertEqual(result["delivery"], "status_only")
             agent.grabowski_agent_competition_start.assert_called_once()
             self.assertEqual(admit.call_count, 1)
 

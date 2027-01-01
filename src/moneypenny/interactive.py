@@ -468,7 +468,7 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
     prompt = _prompt(spec, independent)
     digest = sha256(prompt.encode()).hexdigest()
     identifier = agent._competition_id(provider, mode, digest, request)
-    result = dict(run=rid, task=grant.task, competition=identifier, stage=mode, delivery="readback")
+    result = dict(run=rid, task=grant.task, competition=identifier, stage=mode)
     context = previous["proposal"] if independent else ""
     if len(prompt.encode("utf-8")) > 16_000 or len(context.encode()) > 31500:
         return dict(result, action="WAIT", reason="operator scope required")
@@ -532,6 +532,9 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
 
         review._reserved_review(tuple(contract["quota_pools"]), rid, preflight, submit, wait=False)
     status = agent.grabowski_agent_competition_status(identifier)
+    # A status response can itself report an unresolved invocation. It does
+    # not attest to delivery. Early exits above made no status call at all.
+    result.setdefault("delivery", "status_only")
     if not successor and c._refused(status, identifier, request):
         return _stage(native, scope, grant, bound, previous, successor=True)
     failed = (independent and status.get("lifecycle_state") == "provider_failed"
