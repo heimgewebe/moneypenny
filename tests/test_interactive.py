@@ -313,9 +313,12 @@ class Interaction(unittest.TestCase):
         result = dict(stage="contrast", action="WAIT", state="provider_failed",
                       packet_sha256="5"*64, source_receipt="6"*64)
         with (patch.object(i, "_stage", return_value=result) as stage,
-              patch.object(i, "_delivery_binding") as repair, patch.object(i, "_admission") as admission):
+              patch.object(i, "_delivery_binding", return_value="waiting") as repair, patch.object(i, "_admission") as admission):
             answer = i.cycle(self.n, scope)
-            self.assertEqual(answer, dict(result, original_envelope=prior, current_envelope=current))
+            self.assertEqual(answer, dict(result, original_envelope=prior, current_envelope=current,
+                                          review_lease="waiting"))
+            api.grabowski_bureau_pickup_status.assert_called_once_with(status["coordination"]["run"]["run_id"])
+            self.n.contract.assert_called_once_with(self.spec, observe_only=True)
             stage.assert_called_once_with(self.n, scope, self.g, (status, self.spec, path, head, self.pin),
                                           observe_only=True, prior_envelope=prior)
             repair.assert_called_once_with(self.n, scope, self.g, (status, self.spec, path, head, self.pin),
@@ -342,7 +345,7 @@ class Interaction(unittest.TestCase):
             self.n.pickup.assert_not_called()
             api.resume_interactive_orphan.assert_not_called()
 
-    def test_mixed_history_expiry_and_lost_heartbeat_use_only_successor(self):
+    def test_terminal_review_wait_never_repairs_even_after_repeated_expiry(self):
         from copy import deepcopy
         from tempfile import TemporaryDirectory
 
@@ -410,49 +413,63 @@ class Interaction(unittest.TestCase):
         self.n.observe.return_value = Mock(status="ok", task_id=self.g.task, active_run_id=rid, external_state=None)
         repair = api._repair_existing_assignment_lease_binding
 
-        def renew(*args):
-            self.assertEqual(args[:5], (co, intent, request, acquisition, root))
-            files["lease-reacquire"] = record(identity["envelope_sha256"], live, intent)
-            api.resources.inspect_resource.return_value = live
-            api.grabowski_bureau_pickup_status.return_value = fresh
-
-        repair.side_effect = renew
+        api._lease_repair_activity_id.side_effect = lambda value: "lease-repair:" + value
+        projected = dict(status="valid-bound-activity",
+                         activity_id="lease-repair:" + files["lease-reacquire"]["receipt_sha256"])
+        co["run"]["heartbeat_projection"] = projected
         with patch.object(i, "_origin", return_value=True):
             def deliver(b):
                 return i._delivery_binding(self.n, scope, self.g, b, prior_envelope=prior)
 
-            self.assertIsNone(deliver(bound))
+            self.assertEqual(deliver(bound), "expired")
+            self.assertEqual(deliver(bound), "expired")
+            for wrong in (None, dict(expired, owner_id="other"), dict(expired, expires_at_unix=3),
+                          dict(expired, resource_key="repo:other")):
+                api.resources.inspect_resource.return_value = wrong
+                with self.assertRaises(ValueError):
+                    deliver(bound)
+
+            # A different owner action may have committed the lease but lost
+            # its reply. Only an exact recorded heartbeat proves that generation.
+            files["lease-reacquire"] = record(identity["envelope_sha256"], live, intent)
+            api.resources.inspect_resource.return_value = live
+            api.grabowski_bureau_pickup_status.return_value = fresh
             rebound, _ = i._binding(self.n, scope, self.g, rid, prior_only=True)
-            self.assertIs(rebound[0], fresh)
-            digest = files["lease-reacquire"]["receipt_sha256"]
-            projection["activity_id"] = "lease-repair:" + digest
-            api._lease_repair_activity_id.side_effect = lambda value: "lease-repair:" + value
-            api._current_lease_repair_generation.return_value = [live]
-            api._validate_lease_repair_activity_status.side_effect = [Missing(), {}, {}, {}, {}]
-            api._heartbeat_lease_repair.side_effect = TimeoutError
-            with self.assertRaises(TimeoutError):
+            projection["activity_id"] = projected["activity_id"]
+            with self.assertRaisesRegex(ValueError, "heartbeat not bound"):
                 deliver(rebound)
-            self.assertIsNone(deliver(rebound))
+            projection["activity_id"] = "lease-repair:" + files["lease-reacquire"]["receipt_sha256"]
+            self.assertEqual(deliver(rebound), "waiting")
             with self.assertRaisesRegex(ValueError, "short or foreign lease"):
                 i._generation(self.n, scope, self.g, rebound)
             execution = fresh["execution_binding"]
             execution.update(actively_bound=False, classification="stale", reason_codes=["heartbeat_stale"])
-            self.assertIsNone(deliver(rebound))
+            self.assertEqual(deliver(rebound), "waiting")
             with self.assertRaisesRegex(ValueError, "inactive delegation"):
                 i._generation(self.n, scope, self.g, rebound)
-            with patch.dict(execution, reason_codes=["heartbeat_stale", "unknown"]), \
-                    self.assertRaisesRegex(ValueError, "unverified historical"):
-                deliver(rebound)
-            with patch.object(i, "_previous_delivery", return_value="9"*64), \
-                    self.assertRaisesRegex(i.ChangedEnvelope, "predecessor changed"):
-                deliver(rebound)
-            api._heartbeat_lease_repair.assert_called_once()
-            self.assertEqual(api._heartbeat_lease_repair.call_args.args[-1], files["lease-reacquire"])
-            repair.assert_called_once()
-            api._read_existing_assignment_lease_repair_obligation.assert_not_called()
+            with patch.dict(execution, reason_codes=["heartbeat_stale", "unknown"]):
+                with self.assertRaisesRegex(ValueError, "unverified historical"):
+                    deliver(rebound)
+            with patch.object(i.time, "time", return_value=live["expires_at_unix"]):
+                with self.assertRaisesRegex(ValueError, "drift"):
+                    deliver(rebound)
+            api._heartbeat_lease_repair.assert_not_called()
+            repair.assert_not_called()
             self.n.pickup.assert_not_called()
             api.resume_interactive_orphan.assert_not_called()
             self.agent.grabowski_agent_competition_start.assert_not_called()
+
+    def test_observation_keeps_identity_checks_and_never_opens_mutation_gate(self):
+        from moneypenny.native import Native
+        n = MagicMock()
+        n._verify_coordination.side_effect = ValueError("runtime drift")
+        with self.assertRaisesRegex(ValueError, "runtime drift"):
+            Native.contract(n, {}, observe_only=True)
+        n._effect.assert_not_called()
+        n._effect.side_effect = ValueError("audit lost")
+        with self.assertRaisesRegex(ValueError, "audit lost"):
+            Native.contract(n, {})
+        n._effect.assert_called_once_with()
 
     def test_selects_current_repair_without_discarding_history(self):
         from tempfile import TemporaryDirectory
