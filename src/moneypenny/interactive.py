@@ -216,7 +216,45 @@ class ChangedEnvelope(ValueError):
     """A fresh lease grant must never silently become a new provider request."""
 
 
-def _binding(native, scope, grant, rid, *, orphan=False):
+def _previous_delivery(native, scope, grant, st, intent):
+    """Prove a single unchanged delegation through the original committed envelope."""
+    p = native.p
+    rid = st["run_id"]
+    directory = p._run_directory(rid)
+    approval = intent["operator_approval"]
+    link = approval.get("orphan_scope_amendment")
+    if (scope.policy != "review-before-effect" or "active_scope_amendment" in approval
+            or not isinstance(link, dict) or link.get("same_scope") is not True
+            or link.get("added_resource_keys") != [] or link.get("run_id") != rid
+            or link.get("previous_spec_sha256") != grant.digest or link.get("task_spec_sha256") != grant.digest
+            or link.get("task_revision") != grant.revision
+            or link.get("workspace_head") != intent["workspace"]["baseline_commit"]
+            or intent["required_resource_keys"] != ["repo:" + str(scope.root)]):
+        raise ChangedEnvelope("unsupported successor")
+    request = p._read_bound_json(directory / "request.json", label="request")
+    if (any(request[k] != st[k] for k in ("coordination_root", "registry_root", "registry_binding_sha256"))
+            or request["approval_source"] != approval["source"]
+            or request["task_id"] != grant.task or request["worker_id"] != WORKER):
+        raise ChangedEnvelope("different pickup journal")
+    p._read_journal_registry_binding(directory, request["registry_root"],
+                                     expected_sha256=st["registry_binding_sha256"])
+    # Grabowski follows immutable confirmations, recomputes intent hashes and
+    # verifies the link to the committed root. Pending plans cannot authorize it.
+    identity = p._journal_run_identity(directory, intent)
+    run = st["coordination"]["run"]
+    original = p._read_bound_json(directory / "commit-result.json", label="commit-result")["envelope"]
+    prior = p._sha256(original)
+    old = original["claim_intent"]
+    if (identity["attempt"] != grant.attempt or identity["envelope_sha256"] != run["envelope_sha256"]
+            or prior != link["previous_envelope_sha256"] or prior == identity["envelope_sha256"]
+            or link["previous_intent_sha256"] != old["intent_sha256"]
+            or old["operator_approval"] != {k: v for k, v in approval.items() if k != "orphan_scope_amendment"}
+            or {**old, "operator_approval": approval, "intent_sha256": intent["intent_sha256"]} != intent):
+        raise ChangedEnvelope("unproven previous delivery")
+    return prior
+
+
+def _binding(native, scope, grant, rid, *, orphan=False, prior_only=False):
     native.verify()
     st = native.p.grabowski_bureau_pickup_status(rid)
     co = st["coordination"]
@@ -225,7 +263,8 @@ def _binding(native, scope, grant, rid, *, orphan=False):
     intent = env["claim_intent"]
     approval = intent["operator_approval"]
     if (st["run_id"] != rid or not st["journal_available"] or st["root_binding_source"] != "journal-bound"
-            or (not orphan and st["registry_binding_sha256"] != native.binding["identity"]["binding_sha256"])
+            or (not orphan and not prior_only and "orphan_scope_amendment" not in approval
+                and st["registry_binding_sha256"] != native.binding["identity"]["binding_sha256"])
             or st["coordination_root"] != str(native.root)
             or run["worker_id"] != WORKER or run["task_id"] != grant.task or run["attempt"] != grant.attempt
             or run["run_id"] != rid or run["external_system"] is not None or run["external_id"] is not None
@@ -239,7 +278,11 @@ def _binding(native, scope, grant, rid, *, orphan=False):
         raise ValueError("foreign interactive assignment")
     # The envelope digest participates in both competition IDs. Even a
     # same-scope successor changes it. Do not submit or infer non-start.
-    if "orphan_scope_amendment" in approval or "active_scope_amendment" in approval:
+    if prior_only:
+        if orphan or run["state"] != "assigned":
+            raise ChangedEnvelope("not an assigned successor")
+        prior = _previous_delivery(native, scope, grant, st, intent)
+    elif "orphan_scope_amendment" in approval or "active_scope_amendment" in approval:
         raise ChangedEnvelope("prior delivery requires reconciliation")
     spec = native.spec(grant, historical=True)
     typed = native.v2._task_from_authoritative_spec(spec, "", decoded_json=True)
@@ -252,7 +295,8 @@ def _binding(native, scope, grant, rid, *, orphan=False):
             or plan["workspace_path"] != str(path) or plan["repository"] != str(scope.root)):
         raise ValueError("unbound worktree")
     head = plan["baseline_commit"]
-    return st, spec, path, head, _approval_pin(scope, grant, approval["source"], head)
+    bound = st, spec, path, head, _approval_pin(scope, grant, approval["source"], head)
+    return (bound, prior) if prior_only else bound
 
 
 def _authority(native, scope, spec):
@@ -339,10 +383,53 @@ def _contract(contract, independent):
         raise ValueError("unapproved contrast route")
 
 
-def _resume_activity(p, st, directory, request, intent, acquisition, registry):
+def _successor_obligation(p, directory, request, intent, acquisition, prior, generation):
+    """Check each receipt against its original intent, select only the live generation."""
+    read = p._read_bound_json
+    original = read(directory / "commit-result.json", label="commit-result")["envelope"]
+    if p._sha256(original) != prior:
+        raise ChangedEnvelope("previous commit changed")
+    old = original["claim_intent"]
+    initial = read(directory / "acquisition.json", label="acquisition")
+    p._validate_acquisition(initial)
+    matches = {}
+    paths = [(f, None) for f in directory.glob("lease-repair-obligation-*.json")]
+    for op in ("reacquire", "rebind"):
+        path = directory / f"lease-{op}.json"
+        paths.append((path, "grabowski_bureau_pickup_lease_" + op))
+    for path, kind in paths:
+        try:
+            raw = read(path, label=path.stem)
+        except p.BureauPickupError as exc:
+            if kind is not None and exc.code == f"{path.stem}-missing":
+                continue
+            raise
+        historical = raw["envelope_sha256"] == prior
+        detail = p._validate_existing_assignment_lease_repair_receipt(
+            path.name, kind, raw, directory, old if historical else intent, request,
+            initial if historical else acquisition)
+        receipt = detail[0]
+        digest = p._lease_repair_receipt_sha256(receipt)
+        if kind is None and path.name != f"lease-repair-obligation-{digest}.json":
+            raise ValueError("unbound repair filename")
+        if receipt["lease_generation"] == generation:
+            if historical:
+                raise ChangedEnvelope("old repair cannot bind successor")
+            matches[digest] = detail
+    if len(matches) != 1:
+        raise ValueError("missing or ambiguous successor repair")
+    return next(iter(matches.values()))
+
+
+def _resume_activity(p, st, directory, request, intent, acquisition, registry, *, prior_envelope=None):
     """Complete only the current native obligation. Never enter claim selection."""
-    obligation = p._read_existing_assignment_lease_repair_obligation(
-        directory, intent, request, acquisition)
+    if prior_envelope is None:
+        obligation = p._read_existing_assignment_lease_repair_obligation(
+            directory, intent, request, acquisition)
+    else:
+        obligation = _successor_obligation(
+            p, directory, request, intent, acquisition, prior_envelope,
+            p._current_lease_repair_generation(intent, required=True))
     if obligation is None:
         raise ValueError("no receipt for current generation")
     receipt, journal, external = obligation
@@ -369,7 +456,7 @@ def _resume_activity(p, st, directory, request, intent, acquisition, registry):
     return activity
 
 
-def _delivery_binding(native, scope, grant, bound):
+def _delivery_binding(native, scope, grant, bound, *, prior_envelope=None):
     """Reconcile only an existing assignment before reserving a provider slot."""
     st, spec, path, head, pin = bound
     co = st["coordination"]
@@ -421,7 +508,10 @@ def _delivery_binding(native, scope, grant, bound):
         if not current or current["owner_id"] != prior["owner_id"]:
             raise ValueError("changed lease generation")
         activity = None
-        if expired and p._lease_snapshot(current) != prior:
+        if expired and p._lease_snapshot(current) != prior and prior_envelope is not None:
+            _successor_obligation(p, directory, request, intent, acquisition, prior_envelope,
+                                  [p._lease_snapshot(current)])
+        elif expired and p._lease_snapshot(current) != prior:
             # A committed successor can itself expire before its heartbeat.
             # Only immutable native obligations can prove this generation.
             matches = []
@@ -441,8 +531,14 @@ def _delivery_binding(native, scope, grant, bound):
         if expired:
             p._repair_existing_assignment_lease_binding(co, intent, request, acquisition, directory, registry)
         else:
-            activity = _resume_activity(p, st, directory, request, intent, acquisition, registry)
-        fresh = _binding(native, scope, grant, rid)
+            activity = _resume_activity(p, st, directory, request, intent, acquisition, registry,
+                                        prior_envelope=prior_envelope)
+        if prior_envelope is None:
+            fresh = _binding(native, scope, grant, rid)
+        else:
+            fresh, prior_id = _binding(native, scope, grant, rid, prior_only=True)
+            if prior_id != prior_envelope:
+                raise ChangedEnvelope("predecessor changed during repair")
         after = fresh[0]["coordination"]["run"]
         if (fresh[1:] != bound[1:] or after["envelope_sha256"] != run["envelope_sha256"]
                 or after["heartbeat_projection"]["status"] != "valid-bound-activity"
@@ -472,14 +568,17 @@ def _submission(answer, result, request, body, contract):
                 start_reconciled=answer.get("start_reconciled", False))
 
 
-def _stage(native, scope, grant, bound, previous=None, *, successor=False, initial=None, observe_only=False):
+def _stage(native, scope, grant, bound, previous=None, *, successor=False, initial=None,
+           observe_only=False, prior_envelope=None):
+    if prior_envelope is not None and not observe_only:
+        raise ChangedEnvelope("historical delivery is read-only")
     import grabowski_agent_competition as agent
 
     st, spec, path, head, pin = bound
     rid = st["run_id"]
     independent = previous is not None
     provider, mode = ("grok", "contrast") if independent else ("codex", "competitor")
-    body = dict(run=rid, envelope=st["coordination"]["run"]["envelope_sha256"],
+    body = dict(run=rid, envelope=prior_envelope or st["coordination"]["run"]["envelope_sha256"],
                 scope=scope.source(grant), baseline=head, provider=provider,
                 source_receipt=previous["receipt"] if independent else None)
     request = "penny-" + _digest(body) + ("-r1" if successor else "")
@@ -556,7 +655,8 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
     # not attest to delivery. Early exits above made no status call at all.
     result.setdefault("delivery", "status_only")
     if not successor and c._refused(status, identifier, request):
-        return _stage(native, scope, grant, bound, previous, successor=True, observe_only=observe_only)
+        return _stage(native, scope, grant, bound, previous, successor=True, observe_only=observe_only,
+                      prior_envelope=prior_envelope)
     failed = (independent and status.get("lifecycle_state") == "provider_failed"
               and status.get("candidate_ready") is False and status.get("receipt_present") is False
               and status.get("retry_blocked") is True and status["task"]["state"] == "failed"
@@ -609,7 +709,7 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
     if not patch or sha256(patch.encode()).hexdigest() != candidate["patch_sha256"]:
         raise ValueError("patch identity changed")
     return _stage(native, scope, grant, bound, dict(result, proposal="\n"+json.dumps(patch)),
-                  observe_only=observe_only)
+                  observe_only=observe_only, prior_envelope=prior_envelope)
 
 
 def _origin(native, scope):
@@ -680,8 +780,30 @@ def _recover_review(native, scope, grant, rid):
                 current_envelope=assigned["envelope_sha256"])
 
 
+def _observe_successor(native, scope, grant, rid):
+    bound, prior = _binding(native, scope, grant, rid, prior_only=True)
+    st, spec, _, _, pin = bound
+    run = st["coordination"]["run"]
+    if (pin is None or native.spec(grant, historical=False) != spec
+            or _authority(native, scope, spec) != run["task_sha256"]):
+        raise ChangedEnvelope("changed review contract")
+    native.workspace(run)
+    result = _stage(native, scope, grant, bound, observe_only=True, prior_envelope=prior)
+    if (result.get("stage") != "contrast" or not result.get("source_receipt")
+            or not (result.get("action") == "OPERATOR_REVIEW"
+                    or (result.get("state") == "provider_failed" and result.get("packet_sha256")))):
+        return result
+    _delivery_binding(native, scope, grant, bound, prior_envelope=prior)
+    return dict(result, original_envelope=prior, current_envelope=run["envelope_sha256"])
+
+
 def _continue(native, scope, grant, rid, initial=None):
-    bound = _binding(native, scope, grant, rid)
+    try:
+        bound = _binding(native, scope, grant, rid)
+    except ChangedEnvelope:
+        if initial is not None or scope.policy != "review-before-effect":
+            raise
+        return _observe_successor(native, scope, grant, rid)
     if bound[-1] is not None:
         if initial is None:
             return _stage(native, scope, grant, bound)
