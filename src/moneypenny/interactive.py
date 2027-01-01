@@ -254,7 +254,7 @@ def _previous_delivery(native, scope, grant, st, intent):
     return prior
 
 
-def _binding(native, scope, grant, rid, *, orphan=False, prior_only=False):
+def _binding(native, scope, grant, rid, *, orphan=False, prior_only=False, allow_prior=False):
     native.verify()
     st = native.p.grabowski_bureau_pickup_status(rid)
     co = st["coordination"]
@@ -278,7 +278,8 @@ def _binding(native, scope, grant, rid, *, orphan=False, prior_only=False):
         raise ValueError("foreign interactive assignment")
     # The envelope digest participates in both competition IDs. Even a
     # same-scope successor changes it. Do not submit or infer non-start.
-    if prior_only:
+    prior = None
+    if prior_only or (allow_prior and "orphan_scope_amendment" in approval):
         if orphan or run["state"] != "assigned":
             raise ChangedEnvelope("not an assigned successor")
         prior = _previous_delivery(native, scope, grant, st, intent)
@@ -296,13 +297,13 @@ def _binding(native, scope, grant, rid, *, orphan=False, prior_only=False):
         raise ValueError("unbound worktree")
     head = plan["baseline_commit"]
     bound = st, spec, path, head, _approval_pin(scope, grant, approval["source"], head)
-    return (bound, prior) if prior_only else bound
+    return (bound, prior) if prior_only or allow_prior else bound
 
 
-def _authority(native, scope, spec):
+def _authority(native, scope, spec, *, observe_only=False):
     # Check the supported guarded Bureau interface and the resolved registry
     # resources. A dispatch_run attribute alone is insufficient on version skew.
-    digest, keys, capabilities, workspace = native.contract(spec)
+    digest, keys, capabilities, workspace = native.contract(spec, observe_only=observe_only)
     if (keys != ["repo:"+str(scope.root)] or workspace is not True
             or not set(capabilities) <= set(CAPS) or not scope.permits(spec)):
         raise ValueError("unapproved native interactive contract")
@@ -427,15 +428,10 @@ def _successor_obligation(p, directory, request, intent, acquisition, prior, gen
     return next(iter(matches.values()))
 
 
-def _resume_activity(p, st, directory, request, intent, acquisition, registry, *, prior_envelope=None):
+def _resume_activity(p, st, directory, request, intent, acquisition, registry):
     """Complete only the current native obligation. Never enter claim selection."""
-    if prior_envelope is None:
-        obligation = p._read_existing_assignment_lease_repair_obligation(
-            directory, intent, request, acquisition)
-    else:
-        obligation = _successor_obligation(
-            p, directory, request, intent, acquisition, prior_envelope,
-            p._current_lease_repair_generation(intent, required=True))
+    obligation = p._read_existing_assignment_lease_repair_obligation(
+        directory, intent, request, acquisition)
     if obligation is None:
         raise ValueError("no receipt for current generation")
     receipt, journal, external = obligation
@@ -507,17 +503,38 @@ def _delivery_binding(native, scope, grant, bound, *, prior_envelope=None):
             raise ValueError("changed original delegation")
         registry = p._read_journal_registry_binding(
             directory, request["registry_root"], expected_sha256=st["registry_binding_sha256"])
-        if _authority(native, scope, spec) != run["task_sha256"]:
-            raise ValueError("changed recovery contract")
-        native.workspace(run)
+        # _observe_successor has checked the actual registry and workspace.
+        if prior_envelope is None:
+            if _authority(native, scope, spec) != run["task_sha256"]:
+                raise ValueError("changed recovery contract")
+            native.workspace(run)
         current = p.resources.inspect_resource(key, read_only=True, include_expired=True)
         if not current or current["owner_id"] != prior["owner_id"]:
             raise ValueError("changed lease generation")
         activity = None
-        if expired and p._lease_snapshot(current) != prior and prior_envelope is not None:
-            _successor_obligation(p, directory, request, intent, acquisition, prior_envelope,
-                                  [p._lease_snapshot(current)])
-        elif expired and p._lease_snapshot(current) != prior:
+        if prior_envelope is not None:
+            # The predecessor is evidence, not an executing worker. Inspect
+            # even a second expiry without creating a lease or a heartbeat.
+            generation = p._lease_snapshot(current)
+            if (co["blocking"] is not False or generation["resource_key"] != key
+                    or type(generation["expires_at_unix"]) is not int
+                    or expired != (generation["expires_at_unix"] <= time.time())
+                    or (rebound and [generation] != lease["binding"]["lease_snapshots"])):
+                raise ValueError("review lease drift")
+            projection = run["heartbeat_projection"]
+            if projection["status"] != "valid-bound-activity":
+                raise ValueError("unverified review activity")
+            if generation != prior:
+                receipt, _, _ = _successor_obligation(
+                    p, directory, request, intent, acquisition, prior_envelope, [generation])
+                if projection["activity_id"] != p._lease_repair_activity_id(receipt["receipt_sha256"]):
+                    raise ValueError("repair heartbeat not bound to current generation")
+            if not _origin(native, scope):
+                raise ValueError("repository identity changed")
+            if expired:
+                return "expired"
+            return _review_lease(native, scope, grant, bound)
+        if expired and p._lease_snapshot(current) != prior:
             # A committed successor can itself expire before its heartbeat.
             # Only immutable native obligations can prove this generation.
             matches = []
@@ -537,14 +554,8 @@ def _delivery_binding(native, scope, grant, bound, *, prior_envelope=None):
         if expired:
             p._repair_existing_assignment_lease_binding(co, intent, request, acquisition, directory, registry)
         else:
-            activity = _resume_activity(p, st, directory, request, intent, acquisition, registry,
-                                        prior_envelope=prior_envelope)
-        if prior_envelope is None:
-            fresh = _binding(native, scope, grant, rid)
-        else:
-            fresh, prior_id = _binding(native, scope, grant, rid, prior_only=True)
-            if prior_id != prior_envelope:
-                raise ChangedEnvelope("predecessor changed during repair")
+            activity = _resume_activity(p, st, directory, request, intent, acquisition, registry)
+        fresh = _binding(native, scope, grant, rid)
         after = fresh[0]["coordination"]["run"]
         if (fresh[1:] != bound[1:] or after["envelope_sha256"] != run["envelope_sha256"]
                 or after["heartbeat_projection"]["status"] != "valid-bound-activity"
@@ -552,21 +563,24 @@ def _delivery_binding(native, scope, grant, bound, *, prior_envelope=None):
             raise ValueError("unverified recovery")
         bound = fresh
     if prior_envelope is not None:
-        # A recorded heartbeat can age out while the operator reviews. Do
-        # not refresh it just to read status, nor return a dispatch grant.
-        execution = bound[0]["execution_binding"]
-        if not execution["actively_bound"] and not (
-                execution.get("classification") == "stale"
-                and execution.get("reason_codes") == ["heartbeat_stale"]
-                and bound[0]["coordination"]["run"]["heartbeat_projection"]["status"]
-                == "valid-bound-activity"):
-            raise ValueError("unverified historical assignment")
-        _observed_lease(native, scope, grant, bound, 0)
-        return None
-    # A missing, short or foreign lease must not consume review capacity.
-    # Recheck again under the live reservation immediately before submission.
+        return _review_lease(native, scope, grant, bound)
+    # Recheck under the live reservation immediately before submission.
     _generation(native, scope, grant, bound)
     return bound
+
+
+def _review_lease(native, scope, grant, bound):
+    # A recorded heartbeat can age out while the operator reviews. Do
+    # not refresh it just to read status, nor return a dispatch grant.
+    execution = bound[0]["execution_binding"]
+    if not execution["actively_bound"] and not (
+            execution.get("classification") == "stale"
+            and execution.get("reason_codes") == ["heartbeat_stale"]
+            and bound[0]["coordination"]["run"]["heartbeat_projection"]["status"]
+            == "valid-bound-activity"):
+        raise ValueError("unverified historical assignment")
+    _observed_lease(native, scope, grant, bound, 0)
+    return "waiting"
 
 
 def _submission(answer, result, request, body, contract):
@@ -798,12 +812,11 @@ def _recover_review(native, scope, grant, rid):
                 current_envelope=assigned["envelope_sha256"])
 
 
-def _observe_successor(native, scope, grant, rid):
-    bound, prior = _binding(native, scope, grant, rid, prior_only=True)
+def _observe_successor(native, scope, grant, bound, prior):
     st, spec, _, _, pin = bound
     run = st["coordination"]["run"]
     if (pin is None or native.spec(grant, historical=False) != spec
-            or _authority(native, scope, spec) != run["task_sha256"]):
+            or _authority(native, scope, spec, observe_only=True) != run["task_sha256"]):
         raise ChangedEnvelope("changed review contract")
     native.workspace(run)
     result = _stage(native, scope, grant, bound, observe_only=True, prior_envelope=prior)
@@ -811,17 +824,18 @@ def _observe_successor(native, scope, grant, rid):
             or not (result.get("action") == "OPERATOR_REVIEW"
                     or (result.get("state") == "provider_failed" and result.get("packet_sha256")))):
         return result
-    _delivery_binding(native, scope, grant, bound, prior_envelope=prior)
-    return dict(result, original_envelope=prior, current_envelope=run["envelope_sha256"])
+    lease = _delivery_binding(native, scope, grant, bound, prior_envelope=prior)
+    return dict(result, original_envelope=prior, current_envelope=run["envelope_sha256"],
+                review_lease=lease)
 
 
 def _continue(native, scope, grant, rid, initial=None):
-    try:
+    if initial is None and scope.policy == "review-before-effect":
+        bound, prior = _binding(native, scope, grant, rid, allow_prior=True)
+        if prior is not None:
+            return _observe_successor(native, scope, grant, bound, prior)
+    else:
         bound = _binding(native, scope, grant, rid)
-    except ChangedEnvelope:
-        if initial is not None or scope.policy != "review-before-effect":
-            raise
-        return _observe_successor(native, scope, grant, rid)
     if bound[-1] is not None:
         if initial is None:
             return _stage(native, scope, grant, bound)

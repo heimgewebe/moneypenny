@@ -115,7 +115,7 @@ class Native:
             raise ValueError("TaskSpec changed")
         return row["spec"]
 
-    def _effect(self):
+    def _verify_coordination(self):
         self.verify()
         identity = self._runtime.bureau_runtime_identity(self.registry, state_path=self.db)
         self.client.pins.verify(identity)
@@ -126,6 +126,9 @@ class Native:
                 or scope["state_root"] != str(self.root) or not scope["state_db_existed_at_binding"]
                 or scope["registry_source_commit"] != self.client.pins.commit):
             raise ValueError("coordination authority unavailable")
+
+    def _effect(self):
+        self._verify_coordination()
         self.p.operator._require_operator_mutation("bureau_mutation", path=str(self.root))
 
     @property
@@ -135,8 +138,11 @@ class Native:
             self._store = self.v2.StateStore(self.db, self.root)
         return self._store
 
-    def contract(self, spec):
-        self._effect()
+    def contract(self, spec, *, observe_only=False):
+        if observe_only:
+            self._verify_coordination()
+        else:
+            self._effect()
         # Refuse the claim before allocating a workspace on older deployments.
         import inspect
         dispatch = getattr(self.v2.Dispatcher, "dispatch_run", None)
