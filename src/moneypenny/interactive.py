@@ -86,12 +86,12 @@ class Scope:
                 and not (set(cfg) - allowed))
 
 
-def _expected(grant, obs):
+def _expected(grant, obs, *, prior=False):
     if (obs.status != "ok" or obs.active_run_id is not None or not obs.observation_sha256
             or obs.declared_state != "ready" or obs.status_state not in (None, "ready")
             or obs.task_id != grant.task or obs.spec_sha256 != grant.digest
             or type(obs.spec_revision) is not int or obs.spec_revision != grant.revision
-            or type(obs.next_claim_attempt) is not int or obs.next_claim_attempt != grant.attempt):
+            or type(obs.next_claim_attempt) is not int or obs.next_claim_attempt != grant.attempt + int(prior)):
         raise ValueError("interactive claim changed")
     cas = ClaimExpectation(grant.task, grant.revision, grant.digest, "ready",
                            grant.attempt, obs.observation_sha256)
@@ -173,6 +173,23 @@ def _select(native, scope, *, blocked=None):
         try:
             _expected(grant, obs)
         except ValueError:
+            # Only the immediate predecessor, never permission for a fresh attempt.
+            if (reviewed and type(obs.next_claim_attempt) is int
+                    and obs.next_claim_attempt == grant.attempt + 1
+                    and callable(getattr(native.p, "resume_interactive_orphan", None))):
+                try:
+                    _expected(grant, obs, prior=True)
+                except ValueError:
+                    pass
+                else:
+                    with native.reader.connect() as db:
+                        rows = db.execute(
+                            "SELECT run_id FROM runs WHERE task_id=? AND worker_id=? "
+                            "AND attempt=? AND state='orphaned' LIMIT 2",
+                            (grant.task, WORKER, grant.attempt),
+                        ).fetchall()
+                    if len(rows) == 1 and re.fullmatch(r"BUR-RUN-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{10}", rows[0][0]):
+                        return grant, rows[0][0]
             reject("attempt_changed" if obs.status == "ok" and type(obs.next_claim_attempt) is int
                    and obs.next_claim_attempt != grant.attempt else "claim_snapshot_changed")
             continue
@@ -199,7 +216,7 @@ class ChangedEnvelope(ValueError):
     """A fresh lease grant must never silently become a new provider request."""
 
 
-def _binding(native, scope, grant, rid):
+def _binding(native, scope, grant, rid, *, orphan=False):
     native.verify()
     st = native.p.grabowski_bureau_pickup_status(rid)
     co = st["coordination"]
@@ -208,11 +225,12 @@ def _binding(native, scope, grant, rid):
     intent = env["claim_intent"]
     approval = intent["operator_approval"]
     if (st["run_id"] != rid or not st["journal_available"] or st["root_binding_source"] != "journal-bound"
-            or st["registry_binding_sha256"] != native.binding["identity"]["binding_sha256"]
+            or (not orphan and st["registry_binding_sha256"] != native.binding["identity"]["binding_sha256"])
             or st["coordination_root"] != str(native.root)
             or run["worker_id"] != WORKER or run["task_id"] != grant.task or run["attempt"] != grant.attempt
             or run["run_id"] != rid or run["external_system"] is not None or run["external_id"] is not None
-            or run["error"] is not None or co["claim_intent_sha256"] != intent["intent_sha256"]
+            or run["error"] != (native.p.ORPHAN_RESUME_ERROR if orphan else None)
+            or co["claim_intent_sha256"] != intent["intent_sha256"]
             or any(run[key] != co["run"][key] for key in ("run_id", "worker_id", "attempt", "task_id",
                 "envelope_sha256", "workspace_path", "workspace_branch", "state"))
             or approval["approved"] is not True or approval["level"] != "operator"
@@ -454,7 +472,7 @@ def _submission(answer, result, request, body, contract):
                 start_reconciled=answer.get("start_reconciled", False))
 
 
-def _stage(native, scope, grant, bound, previous=None, *, successor=False, initial=None):
+def _stage(native, scope, grant, bound, previous=None, *, successor=False, initial=None, observe_only=False):
     import grabowski_agent_competition as agent
 
     st, spec, path, head, pin = bound
@@ -475,6 +493,8 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
     try:
         agent._competition_dir(identifier).lstat()
     except FileNotFoundError:
+        if observe_only:
+            return dict(result, action="RECONCILE", reason="prior delivery not proven")
         # Only the native create-only start can consume this identity.
         if initial is not None:
             base, selected = initial
@@ -536,7 +556,7 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
     # not attest to delivery. Early exits above made no status call at all.
     result.setdefault("delivery", "status_only")
     if not successor and c._refused(status, identifier, request):
-        return _stage(native, scope, grant, bound, previous, successor=True)
+        return _stage(native, scope, grant, bound, previous, successor=True, observe_only=observe_only)
     failed = (independent and status.get("lifecycle_state") == "provider_failed"
               and status.get("candidate_ready") is False and status.get("receipt_present") is False
               and status.get("retry_blocked") is True and status["task"]["state"] == "failed"
@@ -588,7 +608,8 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
     patch = receipt["candidate"]["patch"]
     if not patch or sha256(patch.encode()).hexdigest() != candidate["patch_sha256"]:
         raise ValueError("patch identity changed")
-    return _stage(native, scope, grant, bound, dict(result, proposal="\n"+json.dumps(patch)))
+    return _stage(native, scope, grant, bound, dict(result, proposal="\n"+json.dumps(patch)),
+                  observe_only=observe_only)
 
 
 def _origin(native, scope):
@@ -614,6 +635,49 @@ def _source(native, scope):
                           origin, "refs/heads/main"], check=True, text=True,
                          capture_output=True, timeout=15).stdout.split()
     return base if tip == [base, "refs/heads/main"] else None
+
+
+def _recover_review(native, scope, grant, rid):
+    """Resume one proven original review. Never invoke a provider from this path."""
+    bound = _binding(native, scope, grant, rid, orphan=True)
+    st, spec, path, head, pin = bound
+    co = st["coordination"]
+    run = co["run"]
+    if (scope.policy != "review-before-effect" or not _origin(native, scope)
+            or pin is None or run["state"] != "orphaned" or run["reservations"]
+            or co["status"] != "coordinated" or co["lease"]["status"] != "terminal-released-or-expired"
+            or st["execution_binding"]["external_binding"]["present"]
+            or run["workspace_path"] != str(path)
+            or native.spec(grant, historical=False) != spec
+            or _authority(native, scope, spec) != run["task_sha256"]):
+        raise ValueError("unverified orphan")
+    result = _stage(native, scope, grant, bound, observe_only=True)
+    if not (result.get("stage") == "contrast" and result.get("source_receipt")
+            and (result.get("action") == "OPERATOR_REVIEW"
+                 or (result.get("state") == "provider_failed" and result.get("packet_sha256")))):
+        return result
+    expected = _expected(grant, native.observe(grant.task), prior=True)
+    request = dict(worker_id=WORKER, task_id=grant.task, kind="interactive-agent",
+                   capabilities=list(CAPS), expected_claim=expected,
+                   create_workspace=True, lease_ttl_seconds=3600, approval_level="operator",
+                   approval_source=f"{scope.source(grant)} {head} {pin}")
+    native.verify()
+    native.p.resume_interactive_orphan(request, run_id=rid,
+                                       expected_coordination_sha256=st["coordination_sha256"])
+    current = native.p.grabowski_bureau_pickup_status(rid)
+    assigned = current["coordination"]["run"]
+    if (current["run_id"] != rid or assigned["run_id"] != rid or assigned["worker_id"] != WORKER
+            or assigned["attempt"] != grant.attempt or assigned["task_id"] != grant.task
+            or assigned["task_sha256"] != run["task_sha256"]
+            or assigned["workspace_path"] != str(path)
+            or current["coordination"]["lease"]["status"] != "active-bound"
+            or current["execution_binding"]["actively_bound"] is not True
+            or assigned["state"] != "assigned"):
+        raise ValueError("orphan resume needs readback")
+    native.verify()
+    _generation(native, scope, grant, (current, spec, path, head, pin))
+    return dict(result, recovery="same_run", original_envelope=run["envelope_sha256"],
+                current_envelope=assigned["envelope_sha256"])
 
 
 def _continue(native, scope, grant, rid, initial=None):
@@ -687,6 +751,8 @@ def cycle(native, scope):
                 return dict(action="RECONCILE", task=grant.task)
             rid = answer["run_id"]
             return _continue(native, scope, grant, rid, initial=(base, choice))
+        if scope.policy == "review-before-effect" and native.reader.run(rid)["state"] == "orphaned":
+            return _recover_review(native, scope, grant, rid)
         return _continue(native, scope, grant, rid)
     except ChangedEnvelope:
         return dict(action="RECONCILE", task=grant.task, run=rid,
