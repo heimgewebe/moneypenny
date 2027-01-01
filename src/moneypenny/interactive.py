@@ -310,10 +310,16 @@ def _authority(native, scope, spec):
 
 
 def _generation(native, scope, grant, bound):
+    if not bound[0]["execution_binding"]["actively_bound"]:
+        raise ValueError("inactive delegation")
+    return _observed_lease(native, scope, grant, bound, SECONDS+180)
+
+
+def _observed_lease(native, scope, grant, bound, minimum_seconds):
     st, _, path, head, _ = bound
     co = st["coordination"]
     run, lease = co["run"], co["lease"]
-    if (not st["execution_binding"]["actively_bound"] or st["execution_binding"]["external_binding"]["present"]
+    if (st["execution_binding"]["external_binding"]["present"]
             or run["state"] != "assigned" or co["blocking"] is not False or co["status"] != "coordinated"
             or lease["status"] != "active-bound" or not run["reservations"]
             or lease["binding"]["owner_id"] != "bureau-run:"+run["run_id"]
@@ -324,7 +330,7 @@ def _generation(native, scope, grant, bound):
     if (snapshot["resource_key"] != "repo:"+str(scope.root)
             or snapshot["owner_id"] != "bureau-run:"+run["run_id"]
             or type(snapshot["expires_at_unix"]) is not int
-            or snapshot["expires_at_unix"] <= time.time()+SECONDS+180):
+            or snapshot["expires_at_unix"] <= time.time()+minimum_seconds):
         raise ValueError("short or foreign lease")
     obs = native.observe(grant.task)
     # Snapshot revision belongs to the current frontier. The assignment
@@ -545,6 +551,18 @@ def _delivery_binding(native, scope, grant, bound, *, prior_envelope=None):
                 or (activity and after["heartbeat_projection"]["activity_id"] != activity)):
             raise ValueError("unverified recovery")
         bound = fresh
+    if prior_envelope is not None:
+        # A recorded heartbeat can age out while the operator reviews. Do
+        # not refresh it just to read status, nor return a dispatch grant.
+        execution = bound[0]["execution_binding"]
+        if not execution["actively_bound"] and not (
+                execution.get("classification") == "stale"
+                and execution.get("reason_codes") == ["heartbeat_stale"]
+                and bound[0]["coordination"]["run"]["heartbeat_projection"]["status"]
+                == "valid-bound-activity"):
+            raise ValueError("unverified historical assignment")
+        _observed_lease(native, scope, grant, bound, 0)
+        return None
     # A missing, short or foreign lease must not consume review capacity.
     # Recheck again under the live reservation immediately before submission.
     _generation(native, scope, grant, bound)

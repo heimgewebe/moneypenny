@@ -261,7 +261,7 @@ class Interaction(unittest.TestCase):
         self.n.pickup.assert_not_called()
         self.agent.grabowski_agent_competition_start.assert_not_called()
 
-    def test_confirmed_same_scope_is_observation_only(self):
+    def _confirmed_successor(self):
         scope = i.Scope.parse(json.dumps(dict(self.raw, policy="review-before-effect")))
         rid = "BUR-RUN-20261231T121212Z-abcdef1234"
         prior, current = "a"*64, "b"*64
@@ -301,6 +301,15 @@ class Interaction(unittest.TestCase):
         api._journal_run_identity.return_value = identity
         self.spec["execution"]["policy"] = scope.policy
         self.spec["execution"]["approval"] = dict(action_class="repository_mutation", required_level="operator")
+        return scope, status, intent, request, identity, original
+
+    def test_confirmed_same_scope_is_observation_only(self):
+        scope, status, intent, request, identity, _ = self._confirmed_successor()
+        approval = intent["operator_approval"]
+        link = approval["orphan_scope_amendment"]
+        prior, current = link["previous_envelope_sha256"], identity["envelope_sha256"]
+        path = Path(intent["workspace"]["workspace_path"])
+        head, api = link["workspace_head"], self.n.p
         result = dict(stage="contrast", action="WAIT", state="provider_failed",
                       packet_sha256="5"*64, source_receipt="6"*64)
         with (patch.object(i, "_stage", return_value=result) as stage,
@@ -332,6 +341,118 @@ class Interaction(unittest.TestCase):
             admission.assert_not_called()
             self.n.pickup.assert_not_called()
             api.resume_interactive_orphan.assert_not_called()
+
+    def test_mixed_history_expiry_and_lost_heartbeat_use_only_successor(self):
+        from copy import deepcopy
+        from tempfile import TemporaryDirectory
+
+        class Missing(Exception):
+            code = "existing-assignment-lease-repair-heartbeat-readback-missing"
+
+        scope, st, intent, request, identity, old = self._confirmed_successor()
+        api = self.n.p
+        rid, co = st["run_id"], st["coordination"]
+        key, = intent["required_resource_keys"]
+        owner = "bureau-run:" + rid
+        before = dict(owner_id=owner, resource_key=key, expires_at_unix=1)
+        expired, live = dict(before, expires_at_unix=2), dict(before, expires_at_unix=int(i.time.time())+120)
+        st.update(coordination_sha256="7"*64, execution_binding=dict(
+            actively_bound=True, external_binding=dict(present=False)))
+        co.update(status="coordinated", blocking=False, stored_lease_binding=dict(lease_snapshots=[before]),
+                  lease=dict(status="active-binding-drift", error=dict(code="lease-expired")))
+        co["run"]["reservations"] = ["held"]
+        intent["run_id"] = old["run_id"] = rid
+        request["expected_claim"] = i._request(scope, self.g, self.obs, "c"*40, self.choice)["expected_claim"]
+        original = dict(claim_intent_sha256=old["intent_sha256"])
+        acquisition = dict(claim_intent_sha256=intent["intent_sha256"])
+        api._scope_document.side_effect = lambda path, label: {"intent": intent, "acquisition": acquisition}[label]
+        api._lease_snapshot.side_effect = lambda v: v
+        api.resources.inspect_resource.return_value = expired
+        api.BureauPickupError = Missing
+        api._lease_repair_receipt_sha256.side_effect = lambda r: i._digest(
+            {k: v for k, v in r.items() if k != "receipt_sha256"})
+        prior = intent["operator_approval"]["orphan_scope_amendment"]["previous_envelope_sha256"]
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        api._run_directory.return_value = root
+        files = {"request": request, "commit-result": {"envelope": {"claim_intent": old}},
+                 "acquisition": original}
+        api._read_bound_json.side_effect = lambda path, label: files[label]
+
+        def record(envelope, snapshot, source):
+            r = dict(envelope_sha256=envelope, lease_generation=[snapshot], run_id=rid,
+                     claim_intent_sha256=source["intent_sha256"])
+            r["receipt_sha256"] = api._lease_repair_receipt_sha256(r)
+            name = "lease-repair-obligation-" + r["receipt_sha256"]
+            (root / (name + ".json")).touch()
+            files[name] = r
+            return r
+
+        def validate(name, kind, r, path, source, req, acq):
+            self.assertEqual((path, req, r["run_id"]), (root, request, rid))
+            self.assertEqual(r["receipt_sha256"], api._lease_repair_receipt_sha256(r))
+            self.assertEqual(r["claim_intent_sha256"], source["intent_sha256"])
+            self.assertEqual(r["claim_intent_sha256"], acq["claim_intent_sha256"])
+            self.assertEqual(r["envelope_sha256"], prior if source == old else identity["envelope_sha256"])
+            return r, {}, {}
+
+        api._validate_existing_assignment_lease_repair_receipt.side_effect = validate
+        files["lease-rebind"] = record(prior, before, old)
+        files["lease-reacquire"] = record(identity["envelope_sha256"], expired, intent)
+        bound, predecessor = i._binding(self.n, scope, self.g, rid, prior_only=True)
+        self.assertEqual(predecessor, prior)
+        fresh = deepcopy(st)
+        fresh["coordination"]["lease"] = dict(status="active-bound", binding=dict(
+            owner_id=owner, resource_keys=[key], task_id=self.g.task, lease_snapshots=[live]))
+        projection = dict(status="valid-bound-activity")
+        fresh["coordination"]["run"]["heartbeat_projection"] = projection
+        self.n.observe.return_value = Mock(status="ok", task_id=self.g.task, active_run_id=rid, external_state=None)
+        repair = api._repair_existing_assignment_lease_binding
+
+        def renew(*args):
+            self.assertEqual(args[:5], (co, intent, request, acquisition, root))
+            files["lease-reacquire"] = record(identity["envelope_sha256"], live, intent)
+            api.resources.inspect_resource.return_value = live
+            api.grabowski_bureau_pickup_status.return_value = fresh
+
+        repair.side_effect = renew
+        with patch.object(i, "_origin", return_value=True):
+            def deliver(b):
+                return i._delivery_binding(self.n, scope, self.g, b, prior_envelope=prior)
+
+            self.assertIsNone(deliver(bound))
+            rebound, _ = i._binding(self.n, scope, self.g, rid, prior_only=True)
+            self.assertIs(rebound[0], fresh)
+            digest = files["lease-reacquire"]["receipt_sha256"]
+            projection["activity_id"] = "lease-repair:" + digest
+            api._lease_repair_activity_id.side_effect = lambda value: "lease-repair:" + value
+            api._current_lease_repair_generation.return_value = [live]
+            api._validate_lease_repair_activity_status.side_effect = [Missing(), {}, {}, {}, {}]
+            api._heartbeat_lease_repair.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                deliver(rebound)
+            self.assertIsNone(deliver(rebound))
+            with self.assertRaisesRegex(ValueError, "short or foreign lease"):
+                i._generation(self.n, scope, self.g, rebound)
+            execution = fresh["execution_binding"]
+            execution.update(actively_bound=False, classification="stale", reason_codes=["heartbeat_stale"])
+            self.assertIsNone(deliver(rebound))
+            with self.assertRaisesRegex(ValueError, "inactive delegation"):
+                i._generation(self.n, scope, self.g, rebound)
+            with patch.dict(execution, reason_codes=["heartbeat_stale", "unknown"]), \
+                    self.assertRaisesRegex(ValueError, "unverified historical"):
+                deliver(rebound)
+            with patch.object(i, "_previous_delivery", return_value="9"*64), \
+                    self.assertRaisesRegex(i.ChangedEnvelope, "predecessor changed"):
+                deliver(rebound)
+            api._heartbeat_lease_repair.assert_called_once()
+            self.assertEqual(api._heartbeat_lease_repair.call_args.args[-1], files["lease-reacquire"])
+            repair.assert_called_once()
+            api._read_existing_assignment_lease_repair_obligation.assert_not_called()
+            self.n.pickup.assert_not_called()
+            api.resume_interactive_orphan.assert_not_called()
+            self.agent.grabowski_agent_competition_start.assert_not_called()
 
     def test_selects_current_repair_without_discarding_history(self):
         from tempfile import TemporaryDirectory
