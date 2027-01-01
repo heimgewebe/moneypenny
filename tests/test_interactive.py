@@ -179,6 +179,88 @@ class Interaction(unittest.TestCase):
         self.assertNotIn("private reason", json.dumps(wait))
         self.n.pickup.assert_not_called()
 
+    def test_review_orphan_only_immediate_exact_predecessor(self):
+        scope = i.Scope.parse(json.dumps(dict(self.raw, policy="review-before-effect")))
+        self.rows[0]["claim_eligible_with_approval"] = True
+        rid = "BUR-RUN-20261231T121212Z-abcdef1234"
+        cursor = self.n.reader.connect.return_value.__enter__.return_value.execute.return_value
+        cursor.fetchall.return_value = [(rid,)]
+        for change in (dict(next_claim_attempt=12), dict(next_claim_attempt=11, spec_revision=5),
+                       dict(next_claim_attempt=11, spec_sha256="f"*64), dict(next_claim_attempt=True)):
+            self.n.observe.return_value = Observation(**dict(vars(self.obs), **change))
+            self.assertEqual(i._select(self.n, scope), (None, None))
+        self.n.observe.return_value = Observation(**dict(vars(self.obs), next_claim_attempt=11))
+        for rows in ([], [(rid,), (rid,)], [("",)]):
+            cursor.fetchall.return_value = rows
+            self.assertEqual(i._select(self.n, scope), (None, None))
+        cursor.fetchall.return_value = [(rid,)]
+        self.assertEqual(i._select(self.n, scope), (self.g, rid))
+        self.n.pickup.assert_not_called()
+
+    def test_historical_review_never_starts_missing_provider(self):
+        bound = (dict(run_id="r", coordination=dict(run=dict(envelope_sha256="e"))),
+                 self.spec, Path("/repo"), "b"*40, self.pin)
+        self.agent._competition_dir.return_value.lstat.side_effect = FileNotFoundError
+        with patch.object(i, "_admission") as admission:
+            for prior in (None, dict(receipt="r", proposal="text")):
+                result = i._stage(self.n, self.scope, self.g, bound, prior, observe_only=True)
+                self.assertEqual(result["action"], "RECONCILE")
+            admission.assert_not_called()
+        self.agent.grabowski_agent_competition_start.assert_not_called()
+
+    def test_lost_orphan_response_never_reissues_claim_or_model(self):
+        scope = i.Scope.parse(json.dumps(dict(self.raw, policy="review-before-effect")))
+        self.rows[0]["claim_eligible_with_approval"] = True
+        self.n.observe.return_value = Observation(**dict(vars(self.obs), next_claim_attempt=11))
+        rid = "BUR-RUN-20261231T121212Z-abcdef1234"
+        cursor = self.n.reader.connect.return_value.__enter__.return_value.execute.return_value
+        cursor.fetchall.return_value = [(rid,)]
+        path = Path("/repo")
+        run = dict(run_id=rid, state="orphaned", task_id=self.g.task, task_sha256="h",
+                   worker_id=i.WORKER, attempt=10, reservations=[], workspace_path=str(path),
+                   envelope_sha256="d"*64)
+        self.n.reader.run.return_value = run
+        st = dict(run_id=rid, coordination_sha256="c"*64,
+                  coordination=dict(run=run, status="coordinated",
+                                    lease=dict(status="terminal-released-or-expired")),
+                  execution_binding=dict(external_binding=dict(present=False)))
+        bound = (st, self.spec, path, "b"*40, self.pin)
+        result = dict(action="WAIT", stage="contrast", state="provider_failed",
+                      source_receipt="e"*64, packet_sha256="f"*64)
+        self.n.p.resume_interactive_orphan.side_effect = TimeoutError
+        with (patch.object(i, "_binding", return_value=bound) as bind,
+              patch.object(i, "_authority", return_value="h"),
+              patch.object(i, "_origin", return_value="bound"),
+              patch.object(i, "_stage", return_value=result) as stage):
+            self.assertEqual(i.cycle(self.n, scope)["action"], "RECONCILE")
+            stage.assert_called_once_with(self.n, scope, self.g, bound, observe_only=True)
+            req = self.n.p.resume_interactive_orphan.call_args.args[0]
+            self.assertEqual(req["expected_claim"]["attempt"], 10)
+            self.n.reader.active_runs.return_value = [dict(run, state="assigned")]
+            self.n.reader.run.return_value = dict(run, state="assigned")
+            bind.side_effect = i.ChangedEnvelope
+            self.assertEqual(i.cycle(self.n, scope)["action"], "RECONCILE")
+            self.n.p.resume_interactive_orphan.assert_called_once()
+            stage.assert_called_once()
+            self.n.p.resume_interactive_orphan.side_effect = None
+            self.n.p.grabowski_bureau_pickup_status.return_value = dict(
+                run_id=rid, execution_binding=dict(actively_bound=True),
+                coordination=dict(lease=dict(status="active-bound"),
+                                  run=dict(run, state="assigned", envelope_sha256="b"*64)))
+            bind.side_effect = None
+            with patch.object(i, "_generation") as validate:
+                recovered = i._recover_review(self.n, scope, self.g, rid)
+                validate.assert_called_once()
+                self.assertEqual(recovered["recovery"], "same_run")
+                self.assertEqual(recovered["action"], "WAIT")
+                self.assertEqual(recovered["current_envelope"], "b"*64)
+            stage.return_value = dict(action="RECONCILE")
+            self.n.p.resume_interactive_orphan.reset_mock()
+            i._recover_review(self.n, scope, self.g, rid)
+            self.n.p.resume_interactive_orphan.assert_not_called()
+        self.n.pickup.assert_not_called()
+        self.agent.grabowski_agent_competition_start.assert_not_called()
+
     def test_changed_envelope_never_rekeys_a_prior_delivery(self):
         for key in ("orphan_scope_amendment", "active_scope_amendment"):
             rid = "example"
