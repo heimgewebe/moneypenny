@@ -245,6 +245,37 @@ class Interaction(unittest.TestCase):
             admission.assert_not_called()
         self.agent.grabowski_agent_competition_start.assert_not_called()
 
+    def test_orphan_recovery_loads_registry_before_origin(self):
+        scope = i.Scope.parse(json.dumps(dict(self.raw, policy="review-before-effect")))
+        self.spec["execution"].update(policy="review-before-effect",
+            approval=dict(action_class="repository_mutation", required_level="operator"))
+        rid = "BUR-RUN-20261231T121212Z-abcdef1234"
+        path = Path("/repo")
+        run = dict(run_id=rid, state="orphaned", task_id=self.g.task, task_sha256="h",
+                   worker_id=i.WORKER, attempt=10, reservations=[], workspace_path=str(path))
+        st = dict(run_id=rid, coordination=dict(run=run, status="coordinated",
+                    lease=dict(status="terminal-released-or-expired")),
+                  execution_binding=dict(external_binding=dict(present=False)))
+        bound = (st, self.spec, path, "b"*40, self.pin)
+        registered = self.n.reg
+        del self.n.reg  # A fresh Native has no registry until contract().
+        def contract(spec, *, observe_only=False):
+            self.n.reg = registered
+            return ("h", ["repo:"+str(scope.root)], ["git"], True)
+        self.n.contract.side_effect = contract
+        self.n.v2._git.return_value.stdout = "git@github.com:heimgewebe/example.git"
+        with (patch.object(i, "_binding", return_value=bound),
+              patch.object(i, "_stage", return_value=dict(action="RECONCILE")) as stage):
+            self.assertEqual(i._recover_review(self.n, scope, self.g, rid)["action"], "RECONCILE")
+            stage.assert_called_once_with(self.n, scope, self.g, bound, observe_only=True)
+            self.n.v2._git.assert_called_once_with(scope.root, "remote", "get-url", "--all", "origin")
+            self.n.v2._git.return_value.stdout = "git@github.com:foreign/example.git"
+            with self.assertRaisesRegex(ValueError, "unverified orphan"):
+                i._recover_review(self.n, scope, self.g, rid)
+            stage.assert_called_once()
+        self.n.p.resume_interactive_orphan.assert_not_called()
+        self.n.pickup.assert_not_called()
+
     def test_lost_orphan_response_never_reissues_claim_or_model(self):
         scope = i.Scope.parse(json.dumps(dict(self.raw, policy="review-before-effect")))
         self.rows[0]["claim_eligible_with_approval"] = True

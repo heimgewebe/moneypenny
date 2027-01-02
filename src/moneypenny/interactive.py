@@ -842,13 +842,14 @@ def _recover_review(native, scope, grant, rid):
     st, spec, path, head, pin = bound
     co = st["coordination"]
     run = co["run"]
-    if (scope.policy != "review-before-effect" or not _origin(native, scope)
+    if (scope.policy != "review-before-effect"
             or pin is None or run["state"] != "orphaned" or run["reservations"]
             or co["status"] != "coordinated" or co["lease"]["status"] != "terminal-released-or-expired"
             or st["execution_binding"]["external_binding"]["present"]
             or run["workspace_path"] != str(path)
             or native.spec(grant, historical=False) != spec
-            or _authority(native, scope, spec) != run["task_sha256"]):
+            or _authority(native, scope, spec) != run["task_sha256"]
+            or not _origin(native, scope)):
         raise ValueError("unverified orphan")
     result = _stage(native, scope, grant, bound, observe_only=True)
     if not (result.get("stage") == "contrast" and result.get("source_receipt")
