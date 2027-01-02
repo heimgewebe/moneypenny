@@ -24,6 +24,7 @@ class Interaction(unittest.TestCase):
         self.scope = i.Scope.parse(json.dumps(self.raw))
         self.g, self.second = self.scope.grants
         self.n = n = MagicMock()
+        n.current_followup_baseline.return_value = None
         from types import SimpleNamespace
         n.reg.resources = {"repo.example": SimpleNamespace(
             id="repo.example", path=str(self.scope.root),
@@ -43,6 +44,38 @@ class Interaction(unittest.TestCase):
         n.contract.return_value = ("h", ["repo:"+str(self.scope.root)], ["git"], True)
         self.obs = Observation("A-1", "ok", "f"*64, 3, "a"*64, "ready", None, None, None, 10)
         n.observe.return_value = self.obs
+
+    def test_current_followup_uses_native_plan_not_stale_local_main(self):
+        self.n.current_followup_baseline.return_value = "b"*40
+        with patch.object(i, "_origin", return_value="git@github.com:heimgewebe/example.git"), \
+                patch.object(i, "_source", side_effect=AssertionError("legacy read must not run")):
+            self.assertEqual(i._source_for_task(self.n, self.scope, self.spec), ("b"*40, True))
+        with patch.object(i, "_origin", return_value=None), \
+                patch.object(i, "_source", side_effect=AssertionError("must fail closed")):
+            self.assertEqual(i._source_for_task(self.n, self.scope, self.spec), (None, False))
+
+    def test_native_current_followup_plan_is_read_only_and_exact(self):
+        from moneypenny.native import Native
+        from types import SimpleNamespace
+        n = MagicMock()
+        task = SimpleNamespace(id="A-1", execution={"working_repository": "/home/alex/repos/example"})
+        n.v2._task_from_authoritative_spec.return_value = task
+        n.v2._initial_task_source.return_value = "operator-intake-authorized-proposal"
+        n.v2._uses_current_followup_baseline.return_value = True
+        plan = {"allowed": True, "source": {"remote": "origin", "ref": "refs/heads/main",
+                    "commit_sha": "b"*40}, "repo": {"path": task.execution["working_repository"]}}
+        n.v2._current_followup_baseline_plan.return_value = plan
+        self.assertEqual(Native.current_followup_baseline(n, self.spec), "b"*40)
+        n.v2._current_followup_baseline_plan.assert_called_once_with(
+            n.reg, n.reader, task, runtime_identity=n._runtime.bureau_runtime_identity.return_value)
+        n.pickup.assert_not_called()
+        n._effect.assert_not_called()
+        with patch.dict(plan["repo"], {"path": "/foreign"}), self.assertRaises(ValueError):
+            Native.current_followup_baseline(n, self.spec)
+        n.v2._uses_current_followup_baseline.return_value = False
+        n.v2._current_followup_baseline_plan.reset_mock()
+        self.assertIsNone(Native.current_followup_baseline(n, self.spec))
+        n.v2._current_followup_baseline_plan.assert_not_called()
 
     def test_exact_snapshot_and_foreign_work(self):
         self.assertEqual(i._select(self.n, self.scope), (self.g, None))
