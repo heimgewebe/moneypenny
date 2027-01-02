@@ -24,6 +24,7 @@ class Interaction(unittest.TestCase):
         self.scope = i.Scope.parse(json.dumps(self.raw))
         self.g, self.second = self.scope.grants
         self.n = n = MagicMock()
+        n.current_followup_baseline.return_value = None
         from types import SimpleNamespace
         n.reg.resources = {"repo.example": SimpleNamespace(
             id="repo.example", path=str(self.scope.root),
@@ -43,6 +44,38 @@ class Interaction(unittest.TestCase):
         n.contract.return_value = ("h", ["repo:"+str(self.scope.root)], ["git"], True)
         self.obs = Observation("A-1", "ok", "f"*64, 3, "a"*64, "ready", None, None, None, 10)
         n.observe.return_value = self.obs
+
+    def test_current_followup_uses_native_plan_not_stale_local_main(self):
+        self.n.current_followup_baseline.return_value = "b"*40
+        with patch.object(i, "_origin", return_value="git@github.com:heimgewebe/example.git"), \
+                patch.object(i, "_source", side_effect=AssertionError("legacy read must not run")):
+            self.assertEqual(i._source_for_task(self.n, self.scope, self.spec), ("b"*40, True))
+        with patch.object(i, "_origin", return_value=None), \
+                patch.object(i, "_source", side_effect=AssertionError("must fail closed")):
+            self.assertEqual(i._source_for_task(self.n, self.scope, self.spec), (None, False))
+
+    def test_native_current_followup_plan_is_read_only_and_exact(self):
+        from moneypenny.native import Native
+        from types import SimpleNamespace
+        n = MagicMock()
+        task = SimpleNamespace(id="A-1", execution={"working_repository": "/home/alex/repos/example"})
+        n.v2._task_from_authoritative_spec.return_value = task
+        n.v2._initial_task_source.return_value = "operator-intake-authorized-proposal"
+        n.v2._uses_current_followup_baseline.return_value = True
+        plan = {"allowed": True, "source": {"remote": "origin", "ref": "refs/heads/main",
+                    "commit_sha": "b"*40}, "repo": {"path": task.execution["working_repository"]}}
+        n.v2._current_followup_baseline_plan.return_value = plan
+        self.assertEqual(Native.current_followup_baseline(n, self.spec), "b"*40)
+        n.v2._current_followup_baseline_plan.assert_called_once_with(
+            n.reg, n.reader, task, runtime_identity=n._runtime.bureau_runtime_identity.return_value)
+        n.pickup.assert_not_called()
+        n._effect.assert_not_called()
+        with patch.dict(plan["repo"], {"path": "/foreign"}), self.assertRaises(ValueError):
+            Native.current_followup_baseline(n, self.spec)
+        n.v2._uses_current_followup_baseline.return_value = False
+        n.v2._current_followup_baseline_plan.reset_mock()
+        self.assertIsNone(Native.current_followup_baseline(n, self.spec))
+        n.v2._current_followup_baseline_plan.assert_not_called()
 
     def test_exact_snapshot_and_foreign_work(self):
         self.assertEqual(i._select(self.n, self.scope), (self.g, None))
@@ -211,6 +244,37 @@ class Interaction(unittest.TestCase):
                 self.assertEqual(result["action"], "RECONCILE")
             admission.assert_not_called()
         self.agent.grabowski_agent_competition_start.assert_not_called()
+
+    def test_orphan_recovery_loads_registry_before_origin(self):
+        scope = i.Scope.parse(json.dumps(dict(self.raw, policy="review-before-effect")))
+        self.spec["execution"].update(policy="review-before-effect",
+            approval=dict(action_class="repository_mutation", required_level="operator"))
+        rid = "BUR-RUN-20261231T121212Z-abcdef1234"
+        path = Path("/repo")
+        run = dict(run_id=rid, state="orphaned", task_id=self.g.task, task_sha256="h",
+                   worker_id=i.WORKER, attempt=10, reservations=[], workspace_path=str(path))
+        st = dict(run_id=rid, coordination=dict(run=run, status="coordinated",
+                    lease=dict(status="terminal-released-or-expired")),
+                  execution_binding=dict(external_binding=dict(present=False)))
+        bound = (st, self.spec, path, "b"*40, self.pin)
+        registered = self.n.reg
+        del self.n.reg  # A fresh Native has no registry until contract().
+        def contract(spec, *, observe_only=False):
+            self.n.reg = registered
+            return ("h", ["repo:"+str(scope.root)], ["git"], True)
+        self.n.contract.side_effect = contract
+        self.n.v2._git.return_value.stdout = "git@github.com:heimgewebe/example.git"
+        with (patch.object(i, "_binding", return_value=bound),
+              patch.object(i, "_stage", return_value=dict(action="RECONCILE")) as stage):
+            self.assertEqual(i._recover_review(self.n, scope, self.g, rid)["action"], "RECONCILE")
+            stage.assert_called_once_with(self.n, scope, self.g, bound, observe_only=True)
+            self.n.v2._git.assert_called_once_with(scope.root, "remote", "get-url", "--all", "origin")
+            self.n.v2._git.return_value.stdout = "git@github.com:foreign/example.git"
+            with self.assertRaisesRegex(ValueError, "unverified orphan"):
+                i._recover_review(self.n, scope, self.g, rid)
+            stage.assert_called_once()
+        self.n.p.resume_interactive_orphan.assert_not_called()
+        self.n.pickup.assert_not_called()
 
     def test_lost_orphan_response_never_reissues_claim_or_model(self):
         scope = i.Scope.parse(json.dumps(dict(self.raw, policy="review-before-effect")))

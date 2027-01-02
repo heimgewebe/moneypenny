@@ -824,19 +824,32 @@ def _source(native, scope):
     return base if tip == [base, "refs/heads/main"] else None
 
 
+def _source_for_task(native, scope, spec):
+    # Bureau already has an exact remote-head contract for operator-authorized
+    # followups, including import under the original claim lease. Do not
+    # require a stale local tracking ref or introduce a second fetch authority.
+    current = native.current_followup_baseline(spec)
+    if current is None:
+        return _source(native, scope), False
+    if not _origin(native, scope):
+        return None, False
+    return current, True
+
+
 def _recover_review(native, scope, grant, rid):
     """Resume one proven original review. Never invoke a provider from this path."""
     bound = _binding(native, scope, grant, rid, orphan=True)
     st, spec, path, head, pin = bound
     co = st["coordination"]
     run = co["run"]
-    if (scope.policy != "review-before-effect" or not _origin(native, scope)
+    if (scope.policy != "review-before-effect"
             or pin is None or run["state"] != "orphaned" or run["reservations"]
             or co["status"] != "coordinated" or co["lease"]["status"] != "terminal-released-or-expired"
             or st["execution_binding"]["external_binding"]["present"]
             or run["workspace_path"] != str(path)
             or native.spec(grant, historical=False) != spec
-            or _authority(native, scope, spec) != run["task_sha256"]):
+            or _authority(native, scope, spec) != run["task_sha256"]
+            or not _origin(native, scope)):
         raise ValueError("unverified orphan")
     result = _stage(native, scope, grant, bound, observe_only=True)
     if not (result.get("stage") == "contrast" and result.get("source_receipt")
@@ -1015,10 +1028,11 @@ def _dot_cycle(native, scope, grant, rid):
         import grabowski_agent_competition as agent
         spec = native.spec(grant, historical=False)
         _authority(native, scope, spec)
-        base = _source(native, scope)
+        base, current_followup = _source_for_task(native, scope, spec)
         if not base or not _exportable(spec):
             return dict(action="WAIT", reason="unavailable Dot context")
-        agent._context(scope.root, base, list(scope.files), list(scope.files), [])
+        if not current_followup:
+            agent._context(scope.root, base, list(scope.files), list(scope.files), [])
         req = _request(scope, grant, native.observe(grant.task), base, None)
         native.verify()
         if not ingress._dot_locked(ready):
@@ -1029,7 +1043,17 @@ def _dot_cycle(native, scope, grant, rid):
             return dict(action="RECONCILE", task=grant.task)
         rid = answer["run_id"]
     native._effect()
-    run, _, _, _ = _dot_check(native, scope, grant, rid)
+    run, _, path, head = _dot_check(native, scope, grant, rid)
+    # The current-followup checkout exists only after Bureau has materialized
+    # the exact head. Recheck exportability on that bound, clean worktree
+    # before any notification, including recovery after a lost pickup reply.
+    import grabowski_agent_competition as agent
+    try:
+        agent._context(path, head, list(scope.files), list(scope.files), [])
+    except Exception as exc:
+        return dict(action="RECONCILE", task=grant.task, run=rid,
+                    reason="claimed context unavailable before notification",
+                    error=type(exc).__name__)
 
     def notify(row):
         if not ready(row):
@@ -1065,10 +1089,13 @@ def cycle(native, scope):
             _authority(native, scope, spec)
             # Verify committed context before consuming a claim. Agent
             # registration repeats this for the actual checkout baseline.
-            base = _source(native, scope)
+            base, current_followup = _source_for_task(native, scope, spec)
             if not base:
                 return dict(action="WAIT", reason="unsupported origin or stale local main")
-            agent._context(scope.root, base, list(scope.files), list(scope.files), [])
+            if not current_followup:
+                agent._context(scope.root, base, list(scope.files), list(scope.files), [])
+            # Native competition registration validates the actual materialized
+            # checkout context before any provider can be invoked.
             choice = _admission(scope.root, False, len(scope.files))
             if not choice or not c._confirm_codex(choice):
                 return dict(action="WAIT", reason="no included agent available")

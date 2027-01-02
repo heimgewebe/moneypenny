@@ -111,6 +111,33 @@ class Dot(unittest.TestCase):
         self.n.pickup.assert_not_called()
         self.ing._dot_notify.assert_not_called()
 
+    def test_current_followup_materializes_before_context_and_notify(self):
+        agent = sys.modules["grabowski_agent_competition"]
+        self.n.current_followup_baseline.return_value = "c"*40
+        result = self.n.pickup.return_value
+        def pickup(request):
+            agent._context.assert_not_called()
+            self.ing._dot_notify.assert_not_called()
+            return result
+        self.n.pickup.side_effect = pickup
+        with patch.object(i, "_origin", return_value="git@github.com:heimgewebe/example.git"):
+            outcome = i.cycle(self.n, self.scope)
+        self.assertEqual(outcome["transport"], "delivered")
+        agent._context.assert_called_once_with("here", "c"*40,
+                      list(self.scope.files), list(self.scope.files), [])
+        self.ing._dot_notify.assert_called_once()
+
+    def test_invalid_materialized_context_never_notifies(self):
+        agent = sys.modules["grabowski_agent_competition"]
+        self.n.current_followup_baseline.return_value = "c"*40
+        agent._context.side_effect = ValueError("unexportable")
+        with patch.object(i, "_origin", return_value="git@github.com:heimgewebe/example.git"):
+            outcome = i.cycle(self.n, self.scope)
+        self.assertEqual(outcome["action"], "RECONCILE")
+        self.assertEqual(outcome["reason"], "claimed context unavailable before notification")
+        self.n.pickup.assert_called_once()
+        self.ing._dot_notify.assert_not_called()
+
     def test_exact_delivery_and_authenticated_read(self):
         with patch.object(i, "_admission") as models:
             result = i.cycle(self.n, self.scope)

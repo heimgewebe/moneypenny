@@ -115,6 +115,35 @@ class Native:
             raise ValueError("TaskSpec changed")
         return row["spec"]
 
+    def current_followup_baseline(self, spec):
+        """Use Bureau's existing current-followup import contract, not origin/main.
+
+        This is a read-only preflight. Only the subsequent guarded native
+        pickup may materialize missing objects under the task-bound lease.
+        """
+        from contextlib import closing
+        import re
+
+        self.verify()
+        task = self.v2._task_from_authoritative_spec(spec, "", decoded_json=True)
+        with closing(self.reader.connect()) as db:
+            initial = self.v2._initial_task_source(db, task.id)
+        if not self.v2._uses_current_followup_baseline(task, initial):
+            return None
+        identity = self._runtime.bureau_runtime_identity(self.registry, state_path=self.db)
+        self.client.pins.verify(identity)
+        plan = self.v2._current_followup_baseline_plan(
+            self.reg, self.reader, task, runtime_identity=identity)
+        self.verify()
+        source = plan["source"]
+        head = source["commit_sha"]
+        if (plan["allowed"] is not True or source["remote"] != "origin"
+                or source["ref"] != "refs/heads/main"
+                or not isinstance(head, str) or not re.fullmatch("[0-9a-f]{40}", head)
+                or plan["repo"]["path"] != task.execution["working_repository"]):
+            raise ValueError("unbound current followup baseline")
+        return head
+
     def _verify_coordination(self):
         self.verify()
         identity = self._runtime.bureau_runtime_identity(self.registry, state_path=self.db)
