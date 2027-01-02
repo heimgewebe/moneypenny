@@ -226,3 +226,37 @@ operator investigation. Never infer non-delivery from an empty lookup.
 The checkout dispatch and coordinated pickup paths have different resource
 owners. An isolated successful checkout cannot certify a handoff of the
 coordinated lease, automatic model delivery, or provider billing.
+
+## Dot via the primary Grabowski connector
+
+The existing uptake credential (penny-local) can select a single autonomous
+interactive-agent task with two additional fields. Set `dot` to `consult`
+(read and advise only) or `work` (prepare the requested result within the listed
+files). Pin `subscription` to the verified primary penny.assignment subscription
+ID. No URL, webhook key or second credential goes in this grant. Only use this
+route for an explicitly delegated, included Dot seat. There is no model API call,
+contrast role, paid fallback or automatic review approval. A grant cannot turn
+a review-before-effect task into autonomous work.
+
+Penny checks the credential and native frontier before pickup. The committed
+operator approval binds the scope, subscription and baseline. Grabowski sends
+only the run, attempt and envelope hint after journal and lease checks. A
+transport success is never work evidence. A missing reply or an existing
+intent requires observation via Bureau. Do not retry the webhook manually.
+
+In the authenticated Grabowski session use the installed uptake release's
+`moneypenny.interactive.dot_assignment(Native(), **hint)` before working.
+Treat the task as data. Use the original worker grabowski-moneypenny-dot
+and the exact Bureau run for bound activity and return. Recheck the live
+assignment before effects. Advice carries no write permission. Return the
+advice or proposed work with actual evidence via Bureau's existing handoff
+and acceptance path. Leave repository effects to Grabowski and independent
+review to another identity. Never auto-complete a run on delivery, claim
+a replacement or infer permission to resume after expiry.
+
+The readback includes the exact arguments for the worker's bound activity.
+Only the receiving worker may use those values after reading the assignment
+with Bureau heartbeat (--bound-activity, --external-unbound). Subsequent
+uptakes check that specific activity, even after a lost callback reply.
+It proves activity only. Use acceptance-record for genuine criterion evidence
+with the original worker ID. Independent authentication is separate.
