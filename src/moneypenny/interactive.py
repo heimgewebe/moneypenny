@@ -12,6 +12,7 @@ from .core import ClaimExpectation
 from .first import LocalApproval
 
 WORKER = "grabowski-moneypenny-interactive"
+DOT = "grabowski-moneypenny-dot"
 CAPS = ("git", "github", "grabowski", "python", "repository", "shell", "testing")
 SECONDS = 600
 
@@ -28,12 +29,32 @@ class Scope:
     grants: tuple
     policy: str = "autonomous"
 
+    dot: str = ""
+    subscription: str = ""
+
+    @property
+    def worker(self):
+        return DOT if self.dot else WORKER
+
     @classmethod
     def parse(cls, raw):
-        obj = json.loads(raw)
+        def unique(items):
+            if len(dict(items)) != len(items):
+                raise ValueError("ambiguous service grant")
+            return dict(items)
+
+        obj = json.loads(raw, object_pairs_hook=unique)
         policy = obj.pop("policy", "autonomous")
         if policy not in ("autonomous", "review-before-effect"):
             raise ValueError("invalid delegated policy")
+        dot = subscription = ""
+        if "dot" in obj:
+            dot = obj.pop("dot")
+            subscription = obj.pop("subscription", "")
+            if (dot not in ("consult", "work") or policy != "autonomous"
+                    or not isinstance(subscription, str)
+                    or not re.fullmatch("sub_[a-f0-9]{32}", subscription)):
+                raise ValueError("invalid Dot delegation")
         if set(obj) != {"repo", "files", "tasks"}:
             raise ValueError("unexpected delegation fields")
         repo, files, tasks = obj["repo"], obj["files"], obj["tasks"]
@@ -48,13 +69,22 @@ class Scope:
         grants = tuple(LocalApproval(*row) for row in tasks)
         if len(set(g.task for g in grants)) != len(grants):
             raise ValueError("ambiguous task delegation")
-        return cls(repo, tuple(sorted(files)), grants, policy)
+        scope = cls(repo, tuple(sorted(files)), grants, policy, dot, subscription)
+        if dot and (len(grants) != 1 or len(scope.source(grants[0]).encode()) + 106 > 512):
+            raise ValueError("Dot requires one bounded grant")
+        return scope
 
     @property
     def root(self):
         return Path.home() / "repos" / self.repo
 
     def source(self, grant):
+        if self.dot:
+            # The signed-off scope travels in the original Bureau envelope.
+            return json.dumps(dict(repo=self.repo, files=self.files, dot=self.dot,
+                                   subscription=self.subscription,
+                                   tasks=[[grant.task, grant.revision, grant.digest, grant.attempt]]),
+                              sort_keys=True, separators=(",", ":"))
         # Preserve request identities for deployments predating review grants.
         identity = [self.repo, self.files, vars(grant)]
         if self.policy != "autonomous":
@@ -106,8 +136,10 @@ def _route_pin(choice):
 
 
 def _request(scope, grant, obs, base, choice):
-    source = f"{scope.source(grant)} {base} {_route_pin(choice)}"
-    return dict(worker_id=WORKER, task_id=grant.task, kind="interactive-agent",
+    original = scope.source(grant)
+    pin = _digest(original) if scope.dot else _route_pin(choice)
+    source = f"{original} {base} {pin}"
+    return dict(worker_id=scope.worker, task_id=grant.task, kind="interactive-agent",
                 capabilities=list(CAPS), expected_claim=_expected(grant, obs),
                 create_workspace=True, lease_ttl_seconds=3600,
                 approval_level="operator", approval_source=source)
@@ -140,12 +172,13 @@ def _select(native, scope, *, blocked=None):
 
     # A prior assignment takes precedence even if absent from the frontier.
     with native.reader.connect() as db:
-        active = [r for r in native.reader.active_runs(db) if r["worker_id"] == WORKER]
+        active = [r for r in native.reader.active_runs(db) if r["worker_id"] in (WORKER, DOT)]
     if active:
         if len(active) == 1:
             row = active[0]
             for grant in scope.grants:
-                if row["task_id"] == grant.task and row["attempt"] == grant.attempt:
+                if (row["worker_id"] == scope.worker and row["task_id"] == grant.task
+                        and row["attempt"] == grant.attempt):
                     return grant, row["run_id"]
         raise ValueError("reconcile existing delegated assignment")
     options = {g.task: g for g in scope.grants}
@@ -266,14 +299,14 @@ def _binding(native, scope, grant, rid, *, orphan=False, prior_only=False, allow
             or (not orphan and not prior_only and "orphan_scope_amendment" not in approval
                 and st["registry_binding_sha256"] != native.binding["identity"]["binding_sha256"])
             or st["coordination_root"] != str(native.root)
-            or run["worker_id"] != WORKER or run["task_id"] != grant.task or run["attempt"] != grant.attempt
+            or run["worker_id"] != scope.worker or run["task_id"] != grant.task or run["attempt"] != grant.attempt
             or run["run_id"] != rid or run["external_system"] is not None or run["external_id"] is not None
             or run["error"] != (native.p.ORPHAN_RESUME_ERROR if orphan else None)
             or co["claim_intent_sha256"] != intent["intent_sha256"]
             or any(run[key] != co["run"][key] for key in ("run_id", "worker_id", "attempt", "task_id",
                 "envelope_sha256", "workspace_path", "workspace_branch", "state"))
             or approval["approved"] is not True or approval["level"] != "operator"
-            or approval["reviewer"] != WORKER or approval["reference"] != rid
+            or approval["reviewer"] != scope.worker or approval["reference"] != rid
             or approval["task_id"] != grant.task):
         raise ValueError("foreign interactive assignment")
     # The envelope digest participates in both competition IDs. Even a
@@ -861,6 +894,136 @@ def _continue(native, scope, grant, rid, initial=None):
     return dict(action="RETURNED", run=rid, task=grant.task, reason="different pickup baseline")
 
 
+def _dot_check(native, scope, grant, rid):
+    """Check the committed assignment, independently of any incoming event."""
+    bound = _binding(native, scope, grant, rid)
+    st, spec, path, head, pin = bound
+    if pin != _digest(scope.source(grant)) or not _exportable(spec):
+        raise ValueError("Dot grant or baseline changed")
+    _authority(native, scope, spec, observe_only=True)
+    _generation(native, scope, grant, bound)
+    run = st["coordination"]["run"]
+    return run, spec, path, head
+
+
+def _dot_intent(native, rid):
+    import os
+    directory, fd = native.p._open_run_directory(rid, create=False)
+    path = directory / "penny-dot-notify-intent.json"
+    try:
+        os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    finally:
+        os.close(fd)
+    return native.p._read_bound_json(path, label="penny-dot-notify-intent")
+
+
+def _dot_activity(native, rid, grant, hint):
+    run = native.reader.run(rid)
+    if (run["run_id"] != rid or run["worker_id"] != DOT or run["task_id"] != grant.task
+            or run["attempt"] != grant.attempt or run["envelope_sha256"] != hint["envelope_sha256"]
+            or run["state"] != "assigned" or run["external_system"] is not None
+            or run["external_id"] is not None):
+        raise ChangedEnvelope("Dot binding changed")
+    return dict(run_id=rid, activity_id="penny-"+_digest(hint), task_id=grant.task,
+                worker_id=DOT, task_sha256=run["task_sha256"], plan_sha256=run["plan_sha256"],
+                envelope_sha256=run["envelope_sha256"])
+
+
+def _dot_progress(native, scope, grant, rid, intent):
+    # Read a real worker heartbeat after a restart. No inference from HTTP.
+    from bureau.bound_activity import bound_activity_status
+
+    bound = _binding(native, scope, grant, rid)
+    if bound[-1] != _digest(scope.source(grant)):
+        raise ChangedEnvelope("Dot grant changed")
+    hint = dict(run_id=rid, attempt=grant.attempt,
+                envelope_sha256=bound[0]["coordination"]["run"]["envelope_sha256"])
+    expected = _dot_activity(native, rid, grant, hint)
+    if (intent["kind"] != "penny-dot-notify-intent-v1" or intent["assignment"] != hint
+            or intent["event_id"] != expected["activity_id"]):
+        raise ChangedEnvelope("foreign Dot intent")
+    status = bound_activity_status(native.reader, rid, expected["activity_id"])
+    if status["status"] == "recorded":
+        activity = status["bound_activity"]["activity"]
+        if (all(activity[key] == value for key, value in expected.items())
+                and activity["external_binding"]["status"] == "explicitly-unbound"):
+            return dict(action="WAIT", run=rid, reason="bound activity recorded, await result")
+    return dict(action="RECONCILE", run=rid, reason="unconfirmed Dot activity, never resend")
+
+
+def dot_assignment(native, run_id, attempt, envelope_sha256):
+    """Authenticated Grabowski readback. A wake is a lookup hint only."""
+    if (type(attempt) is not int or attempt < 1
+            or not re.fullmatch(r"BUR-RUN-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{10}", run_id)
+            or not re.fullmatch("[a-f0-9]{64}", envelope_sha256)):
+        raise ValueError("invalid hint")
+    native.verify()
+    hint = dict(run_id=run_id, attempt=attempt, envelope_sha256=envelope_sha256)
+    intent = _dot_intent(native, run_id)
+    if (not intent or intent["kind"] != "penny-dot-notify-intent-v1"
+            or intent["assignment"] != hint or intent["event_id"] != "penny-" + _digest(hint)):
+        raise ValueError("no matching Dot notification")
+    env = native.v2._claim_bound_envelope(native.reader, run_id, envelope_sha256)
+    source = env["claim_intent"]["operator_approval"]["source"]
+    scope = Scope.parse(source.rsplit(" ", 2)[0])
+    grant, = scope.grants
+    if not scope.dot or grant.attempt != attempt:
+        raise ValueError("not a Dot grant")
+    run, spec, path, head = _dot_check(native, scope, grant, run_id)
+    if run["envelope_sha256"] != envelope_sha256:
+        raise ChangedEnvelope("stale Dot event")
+    return dict(**hint, task=grant.task, revision=grant.revision, spec_sha256=grant.digest,
+                activity=_dot_activity(native, run_id, grant, hint),
+                role=scope.dot, files=scope.files, workspace=str(path), baseline=head,
+                title=spec["title"], goal=spec["goal"],
+                acceptance=[x["assertion"] for x in spec["acceptance"]])
+
+
+def _dot_cycle(native, scope, grant, rid):
+    # No provider invocation, review fallback, orphan recovery or second queue.
+    if rid:
+        intent = _dot_intent(native, rid)
+        if intent is not None:
+            return _dot_progress(native, scope, grant, rid, intent)
+    import grabowski_transport_ingress as ingress
+
+    def ready(row):
+        return bool(row and row["id"] == scope.subscription and row["expires"] > time.time()+120)
+
+    if not callable(getattr(ingress, "_dot_notify", None)) or not ingress._dot_locked(ready):
+        return dict(action="WAIT", reason="no current bound Dot subscription")
+    if not rid:
+        import grabowski_agent_competition as agent
+        spec = native.spec(grant, historical=False)
+        _authority(native, scope, spec)
+        base = _source(native, scope)
+        if not base or not _exportable(spec):
+            return dict(action="WAIT", reason="unavailable Dot context")
+        agent._context(scope.root, base, list(scope.files), list(scope.files), [])
+        req = _request(scope, grant, native.observe(grant.task), base, None)
+        native.verify()
+        if not ingress._dot_locked(ready):
+            return dict(action="WAIT", reason="Dot subscription changed")
+        answer = native.pickup(req)
+        if (answer.get("kind") != "grabowski_bureau_pickup" or answer.get("status") != "claimed"
+                or answer.get("task_id") != grant.task or not answer.get("run_id")):
+            return dict(action="RECONCILE", task=grant.task)
+        rid = answer["run_id"]
+    native._effect()
+    run, _, _, _ = _dot_check(native, scope, grant, rid)
+
+    def notify(row):
+        if not ready(row):
+            return "unavailable"
+        return ingress._dot_notify(row, rid, grant.attempt, run["envelope_sha256"])
+
+    result = ingress._dot_locked(notify)
+    return dict(action="WAIT" if result == "delivered" else "RECONCILE",
+                task=grant.task, run=rid, transport=result)
+
+
 def cycle(native, scope):
     blocked = {}
     try:
@@ -871,6 +1034,8 @@ def cycle(native, scope):
         return dict(action="WAIT", reason="no eligible delegated task",
                     blocked=blocked or {"absent_from_frontier": len(scope.grants)})
     try:
+        if scope.dot:
+            return _dot_cycle(native, scope, grant, rid)
         if not rid:
             import grabowski_agent_competition as agent
             if (not callable(getattr(agent.tasks.resources, "require_bureau_competition_lease", None))
