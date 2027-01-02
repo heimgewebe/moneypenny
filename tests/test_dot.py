@@ -56,7 +56,7 @@ class Dot(unittest.TestCase):
         self.assertNotEqual(work.source(self.g), self.scope.source(self.g))
         self.assertEqual(work.worker, i.DOT)
 
-    def test_registered_external_origin_for_dot_only(self):
+    def test_registered_external_origin_for_all_routes(self):
         from types import SimpleNamespace
         scope = i.Scope.parse(json.dumps(dict(self.raw, repo="magic", dot="work")))
         resource = SimpleNamespace(id="repo.magic", path=str(scope.root),
@@ -82,6 +82,19 @@ class Dot(unittest.TestCase):
         normal = i.Scope.parse(json.dumps(dict(repo="magic", files=["docs/test.md"],
                         tasks=self.raw["tasks"])))
         self.assertIsNone(i._origin(self.n, normal))
+        self.n.reg.resources = {"repo.magic": resource}
+        self.assertEqual(i._origin(self.n, normal), "git@github.com:alexdermohr/magic.git")
+        # A registered personal repository is not a special-case Magic alias.
+        for alias in ("commonthing", "future-project"):
+            ordinary = i.Scope.parse(json.dumps(dict(repo=alias, files=["docs/test.md"],
+                        tasks=self.raw["tasks"])))
+            r = SimpleNamespace(id="repo." + alias, path=str(ordinary.root),
+                grabowski_key="repo:" + str(ordinary.root), github_slug="alexdermohr/" + alias)
+            self.n.reg.resources = {r.id: r}
+            self.n.v2._git.return_value.stdout = "https://github.com/" + r.github_slug
+            self.assertEqual(i._origin(self.n, ordinary), self.n.v2._git.return_value.stdout)
+            self.n.v2._git.return_value.stdout = "https://github.com/other/" + alias
+            self.assertIsNone(i._origin(self.n, ordinary))
 
     def test_multiple_filename_suffixes_remain_relative(self):
         scope = i.Scope.parse(json.dumps(dict(self.raw, files=["src/overlayRuntime.test.ts"])))

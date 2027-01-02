@@ -24,6 +24,10 @@ class Interaction(unittest.TestCase):
         self.scope = i.Scope.parse(json.dumps(self.raw))
         self.g, self.second = self.scope.grants
         self.n = n = MagicMock()
+        from types import SimpleNamespace
+        n.reg.resources = {"repo.example": SimpleNamespace(
+            id="repo.example", path=str(self.scope.root),
+            grabowski_key="repo:" + str(self.scope.root), github_slug="heimgewebe/example")}
         n.reader.active_runs.return_value = []
         self.rows = [dict(task_id=g.task, eligible=True, effective_state="ready",
                           claim_reasons=[], claim_resources=["repo.example"])
@@ -567,6 +571,7 @@ class Interaction(unittest.TestCase):
         self.agent.grabowski_agent_competition_status.assert_not_called()
 
     def test_native_start_reply_distinguished_from_readback(self):
+        self.n.reg.resources["repo.example"].github_slug = "alexdermohr/example"
         agent = self.agent
         agent._competition_id.return_value = "one"
         agent.tasks.resources.require_bureau_competition_lease.return_value = nullcontext()
@@ -594,6 +599,8 @@ class Interaction(unittest.TestCase):
                     continue
                 result = i._stage(self.n, self.scope, self.g, bound, initial=(bound[3], self.choice))
                 self.assertEqual(result["delivery"], "existing" if existing else "submitted")
+                self.assertEqual(agent.tasks.resources.require_bureau_competition_lease.call_args.kwargs["repo"],
+                                 "alexdermohr/example")
                 event = json.loads(emit.call_args.args[0])
                 self.assertIs(event["already_started"], existing)
                 self.assertEqual(event["task_id"], "a"*24)
