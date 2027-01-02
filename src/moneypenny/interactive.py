@@ -703,8 +703,11 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
             snapshot = _generation(native, scope, grant, live)
             keys = agent._competition_task_resource_keys(identifier, dict(
                 repository=str(path), expected_head=head, task_sha256=digest, provider=provider, mode=mode))
+            slug = _registered_slug(native, scope)
+            if not slug:
+                raise ValueError("repository registration changed")
             with agent.tasks.resources.require_bureau_competition_lease(
-                    snapshot, repo="heimgewebe/"+scope.repo, workspace=path,
+                    snapshot, repo=slug, workspace=path,
                     runtime_seconds=SECONDS+180, keys=keys):
                 answer = agent.grabowski_agent_competition_start(
                     request_id=request, provider=provider, mode=mode, route_id=contract["route_id"],
@@ -782,21 +785,23 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
                   observe_only=observe_only, prior_envelope=prior_envelope)
 
 
+def _registered_slug(native, scope):
+    # Bureau owns the repository identity for every interactive route.
+    resource = native.reg.resources.get("repo." + scope.repo)
+    if (resource is None or resource.id != "repo." + scope.repo
+            or resource.path != str(scope.root)
+            or resource.grabowski_key != "repo:" + str(scope.root)
+            or not isinstance(resource.github_slug, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}",
+                                resource.github_slug)):
+        return None
+    return resource.github_slug
+
+
 def _origin(native, scope):
-    # The provider review registration API retains its narrower owner scope.
-    # Dot does not register a provider review: its authority comes from the
-    # exact Bureau repository resource already validated by _authority.
-    slug = "heimgewebe/" + scope.repo
-    if scope.dot:
-        resource = native.reg.resources.get("repo." + scope.repo)
-        if (resource is None or resource.id != "repo." + scope.repo
-                or resource.path != str(scope.root)
-                or resource.grabowski_key != "repo:" + str(scope.root)
-                or not isinstance(resource.github_slug, str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}",
-                                    resource.github_slug)):
-            return None
-        slug = resource.github_slug
+    slug = _registered_slug(native, scope)
+    if not slug:
+        return None
     git = native.v2._git
     origin = git(scope.root, "remote", "get-url", "--all", "origin").stdout.strip()
     if origin not in {prefix + slug + suffix
