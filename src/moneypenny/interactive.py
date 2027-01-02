@@ -61,7 +61,7 @@ class Scope:
         if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", repo)
                 or not isinstance(files, list) or not 1 <= len(files) <= 20
                 or len(set(files)) != len(files)
-                or any(not re.fullmatch(r"(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+[.][a-zA-Z0-9]+", f)
+                or any(not re.fullmatch(r"(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+(?:[.][a-zA-Z0-9_-]+)*[.][a-zA-Z0-9]+", f)
                        for f in files)
                 or not isinstance(tasks, list) or not 1 <= len(tasks) <= 16
                 or any(not isinstance(t, list) or len(t) != 4 for t in tasks)):
@@ -783,11 +783,23 @@ def _stage(native, scope, grant, bound, previous=None, *, successor=False, initi
 
 
 def _origin(native, scope):
-    # The registration API currently supports only heimgewebe. Do not
-    # infer an owner from the workspace basename or a historical branch.
+    # The provider review registration API retains its narrower owner scope.
+    # Dot does not register a provider review: its authority comes from the
+    # exact Bureau repository resource already validated by _authority.
+    slug = "heimgewebe/" + scope.repo
+    if scope.dot:
+        resource = native.reg.resources.get("repo." + scope.repo)
+        if (resource is None or resource.id != "repo." + scope.repo
+                or resource.path != str(scope.root)
+                or resource.grabowski_key != "repo:" + str(scope.root)
+                or not isinstance(resource.github_slug, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}",
+                                    resource.github_slug)):
+            return None
+        slug = resource.github_slug
     git = native.v2._git
     origin = git(scope.root, "remote", "get-url", "--all", "origin").stdout.strip()
-    if origin not in {prefix + "heimgewebe/" + scope.repo + suffix
+    if origin not in {prefix + slug + suffix
                       for prefix in ("git@github.com:", "https://github.com/")
                       for suffix in ("", ".git")}:
         return None
