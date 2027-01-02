@@ -26,6 +26,7 @@ class NativeReads(Portfolio):
                        isDraft=False, headRefOid=SHA, mergeCommit={"oid": "b" * 40})
         self.pins = Pins("a" * 64, SHA, "b" * 64, Path("/state"))
         self.pull_calls = 0
+        self._squash_proofs = {}
         self.client = Mock()
         self.client.snapshot.return_value = SimpleNamespace(active_run_id=RUN, successor_event_id=None)
 
@@ -567,6 +568,35 @@ class TestPortfolio(unittest.TestCase):
             p.pr["mergeCommit"] = None
             self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
             p.commit.assert_called_once()
+
+    def test_squash_requires_exact_tree_and_single_parent(self):
+        for changes in (
+            {}, {"sha": "e" * 40}, {"parents": [{"sha": "e" * 40}]},
+            {"parents": [{"sha": "d" * 40}, {"sha": "e" * 40}]},
+            {"tree": {"sha": "e" * 40}}, {"tree": None},
+        ):
+            p = NativeReads()
+            merge, head, base, tree = "b" * 40, SHA, "d" * 40, "c" * 40
+            merge_obj = {"sha": merge, "parents": [{"sha": base}], "tree": {"sha": tree}}
+            source = {"sha": head, "parents": [{"sha": base}], "tree": {"sha": tree}, **changes}
+            p.commit = Mock(side_effect=lambda repo, oid: merge_obj if oid == merge else source)
+            report = p.scan()
+            self.assertIs(report["decision"]["action"], Action.RECONCILE if changes else Action.VERIFY)
+            if changes:
+                self.assertNotIn("verification", report)
+            else:
+                self.assertEqual(report["pr"]["merge_relation"], "same_tree_same_parent")
+                self.assertFalse(report["verification"]["acceptance_written"])
+            self.assertEqual(p.commit.call_count, 2)
+            if not changes:
+                repeated = p.scan()
+                self.assertIs(repeated["decision"]["action"], Action.VERIFY)
+                self.assertEqual(p.commit.call_count, 2)
+                self.assertEqual(p.pull_calls, 4)
+                self.assertEqual(repeated["pr"]["equivalence"], {"parent": base, "tree": tree})
+                p.pr["headRefOid"] = "e" * 40
+                self.assertIs(p.scan()["decision"]["action"], Action.RECONCILE)
+                self.assertEqual(p.commit.call_count, 2)
 
     def test_later_push_and_old_merge_never_verify(self):
         p = NativeReads()
