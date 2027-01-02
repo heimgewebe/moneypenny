@@ -41,6 +41,8 @@ class Portfolio:
         self.gh_sha256 = (_digest(gh_sha256) if gh_sha256 is not None
                           else sha256(self.gh.read_bytes()).hexdigest())
         self.client = BureauReadClient(executable, pins, timeout=20)
+        # Only immutable, positive Git object proofs, never PR or Bureau state.
+        self._squash_proofs: dict[tuple[str, int, str, str], tuple[str, str]] = {}
 
     def read(self, *args: str) -> dict:
         return _object(self.client.full(*args)["result"])
@@ -247,14 +249,43 @@ class Portfolio:
             if merge_id != head:
                 # The PR's current head may have moved after merge. A squash
                 # or rebase alone is not proof of the required parent edge.
-                obj = self.commit(repo, merge_id)
-                parents = obj.get("parents")
-                if (obj.get("sha") != merge_id or not isinstance(parents, list)
-                        or not all(isinstance(p, dict) and isinstance(p.get("sha"), str)
-                                   and _SHA.fullmatch(p["sha"]) for p in parents)
-                        or not any(p["sha"] == head for p in parents)):
-                    return Decision(Action.RECONCILE, "effective head neither merge commit nor direct parent")
-                relation = "direct_parent"
+                key = (repo, int(number), head, merge_id)
+                proof = self._squash_proofs.get(key)
+                if proof is not None:
+                    relation = "same_tree_same_parent"
+                else:
+                    obj = self.commit(repo, merge_id)
+                    parents = obj.get("parents")
+                    if (obj.get("sha") != merge_id or not isinstance(parents, list)
+                            or not all(isinstance(p, dict) and isinstance(p.get("sha"), str)
+                                       and _SHA.fullmatch(p["sha"]) for p in parents)):
+                        return Decision(Action.RECONCILE, "invalid merge commit evidence")
+                    if any(p["sha"] == head for p in parents):
+                        relation = "direct_parent"
+                    else:
+                        # For a squash on the exact same base, an equal tree proves
+                        # the same immutable contents, not a general ancestry claim.
+                        tree = obj.get("tree")
+                        if (len(parents) != 1 or not isinstance(tree, dict)
+                                or not isinstance(tree.get("sha"), str)
+                                or not _SHA.fullmatch(tree["sha"])):
+                            return Decision(Action.RECONCILE, "effective head neither merge commit nor direct parent")
+                        source = self.commit(repo, head)
+                        source_parents = source.get("parents")
+                        source_tree = source.get("tree")
+                        if (source.get("sha") != head or not isinstance(source_parents, list)
+                                or len(source_parents) != 1 or not isinstance(source_parents[0], dict)
+                                or source_parents[0].get("sha") != parents[0]["sha"]
+                                or not isinstance(source_tree, dict)
+                                or source_tree.get("sha") != tree["sha"]):
+                            return Decision(Action.RECONCILE, "unproved squash equivalence")
+                        relation = "same_tree_same_parent"
+                        proof = (parents[0]["sha"], tree["sha"])
+                        if len(self._squash_proofs) >= 100:
+                            self._squash_proofs.pop(next(iter(self._squash_proofs)))
+                        self._squash_proofs[key] = proof
+                if proof is not None:
+                    report["pr"]["equivalence"] = {"parent": proof[0], "tree": proof[1]}
             report["pr"]["merge_relation"] = relation
         decision = existing_action(pr.get("state"), merge_id)
         if decision.action in (Action.VERIFY, Action.REVIEW):
