@@ -56,6 +56,41 @@ class Dot(unittest.TestCase):
         self.assertNotEqual(work.source(self.g), self.scope.source(self.g))
         self.assertEqual(work.worker, i.DOT)
 
+    def test_registered_external_origin_for_dot_only(self):
+        from types import SimpleNamespace
+        scope = i.Scope.parse(json.dumps(dict(self.raw, repo="magic", dot="work")))
+        resource = SimpleNamespace(id="repo.magic", path=str(scope.root),
+                                   grabowski_key="repo:" + str(scope.root),
+                                   github_slug="alexdermohr/magic")
+        self.n.reg.resources = {"repo.magic": resource}
+        self.n.v2._git.return_value.stdout = "git@github.com:alexdermohr/magic.git"
+        self.assertEqual(i._origin(self.n, scope), "git@github.com:alexdermohr/magic.git")
+        for remote in ("https://github.com/alexdermohr/magic", "https://github.com/other/magic",
+                       "git@github.com:alexdermohr/magic.git\ngit@github.com:other/magic.git"):
+            self.n.v2._git.return_value.stdout = remote
+            self.assertEqual(i._origin(self.n, scope), remote if remote == "https://github.com/alexdermohr/magic" else None)
+        self.n.v2._git.return_value.stdout = "git@github.com:alexdermohr/magic.git"
+        for key, value in (("id", "repo.other"), ("path", "/foreign/magic"),
+                           ("grabowski_key", "repo:/foreign/magic"), ("github_slug", "evil.invalid/magic"),
+                           ("github_slug", "../magic"), ("github_slug", None)):
+            prior = getattr(resource, key)
+            setattr(resource, key, value)
+            self.assertIsNone(i._origin(self.n, scope))
+            setattr(resource, key, prior)
+        self.n.reg.resources = {}
+        self.assertIsNone(i._origin(self.n, scope))
+        normal = i.Scope.parse(json.dumps(dict(repo="magic", files=["docs/test.md"],
+                        tasks=self.raw["tasks"])))
+        self.assertIsNone(i._origin(self.n, normal))
+
+    def test_multiple_filename_suffixes_remain_relative(self):
+        scope = i.Scope.parse(json.dumps(dict(self.raw, files=["src/overlayRuntime.test.ts"])))
+        self.assertEqual(scope.files, ("src/overlayRuntime.test.ts",))
+        for bad in ("../x.test.ts", "src/../x.test.ts", "/src/x.test.ts",
+                    "src/x..test.ts", "src/.hidden.ts", "src/test.ts/", "src/test;cmd.ts"):
+            with self.assertRaises(ValueError):
+                i.Scope.parse(json.dumps(dict(self.raw, files=[bad])))
+
     def test_no_subscription_or_switched_recipient(self):
         for row in (None, dict(self.row, expires=time.time()+10), dict(self.row, id="other")):
             self.row = row
